@@ -22,7 +22,6 @@ CERTIFICATE_TYPES = {
         "fields": [
             {"key": "bank_name", "label": "开户行", "type": "text"},
             {"key": "card_type", "label": "卡类型", "type": "select", "options": ["借记卡", "信用卡"]},
-            {"key": "branch", "label": "支行", "type": "text"},
             {"key": "phone", "label": "预留手机号", "type": "text"},
         ],
         "display": "bank_card",
