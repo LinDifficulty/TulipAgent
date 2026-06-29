@@ -978,9 +978,7 @@ export interface CertificateData {
   data: string | null;
   notes: string | null;
   attachments: string | null;
-  scope: string;
   created_by: string;
-  group_id: number | null;
   created_at: string;
   updated_at: string | null;
 }
@@ -1001,7 +999,6 @@ export async function createCertificate(data: {
   data?: Record<string, any>;
   notes?: string;
   attachments?: string;
-  scope?: string;
 }): Promise<CertificateData> {
   const response = await authFetch(`${API_BASE}/api/certificates/`, {
     method: "POST",
@@ -1048,7 +1045,6 @@ export async function updateCertificate(
     data?: Record<string, any>;
     notes?: string;
     attachments?: string;
-    scope?: string;
   }
 ): Promise<CertificateData> {
   const response = await authFetch(`${API_BASE}/api/certificates/${id}`, {

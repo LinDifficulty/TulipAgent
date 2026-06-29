@@ -1,11 +1,12 @@
 """证件档案 API 路由"""
+
 import json
 from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select, or_
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
@@ -25,7 +26,6 @@ class CertificateCreate(BaseModel):
     data: dict = {}
     notes: Optional[str] = None
     attachments: Optional[str] = None
-    scope: str = "shared"
 
 
 class CertificateUpdate(BaseModel):
@@ -36,7 +36,6 @@ class CertificateUpdate(BaseModel):
     data: Optional[dict] = None
     notes: Optional[str] = None
     attachments: Optional[str] = None
-    scope: Optional[str] = None
 
 
 class CertificateResponse(BaseModel):
@@ -48,9 +47,7 @@ class CertificateResponse(BaseModel):
     data: Optional[str]
     notes: Optional[str]
     attachments: Optional[str]
-    scope: str
     created_by: str
-    group_id: Optional[int]
     created_at: datetime
     updated_at: Optional[datetime]
 
@@ -83,9 +80,7 @@ async def create_certificate(
         data=json.dumps(cert_data.data, ensure_ascii=False) if cert_data.data else None,
         notes=cert_data.notes,
         attachments=cert_data.attachments,
-        scope=cert_data.scope,
         created_by=str(account.id),
-        group_id=account.group_id if cert_data.scope == "shared" else None,
     )
     db.add(certificate)
     await db.commit()
@@ -99,16 +94,8 @@ async def list_certificates(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取证件列表（支持按类型筛选）"""
-    query = select(Certificate)
-
-    if account.group_id is not None:
-        query = query.where(or_(
-            Certificate.group_id == account.group_id,
-            Certificate.created_by == str(account.id),
-        ))
-    else:
-        query = query.where(Certificate.created_by == str(account.id))
+    """获取证件列表（仅自己创建的）"""
+    query = select(Certificate).where(Certificate.created_by == str(account.id))
 
     if cert_type:
         query = query.where(Certificate.cert_type == cert_type)
@@ -129,9 +116,7 @@ async def get_certificate(
     if not certificate:
         raise HTTPException(status_code=404, detail="证件不存在")
 
-    is_owner = certificate.created_by == str(account.id)
-    in_group = account.group_id is not None and certificate.group_id == account.group_id
-    if not is_owner and not in_group:
+    if certificate.created_by != str(account.id):
         raise HTTPException(status_code=403, detail="无权访问此证件")
 
     return certificate
@@ -171,9 +156,6 @@ async def update_certificate(
         certificate.notes = cert_data.notes
     if cert_data.attachments is not None:
         certificate.attachments = cert_data.attachments
-    if cert_data.scope is not None:
-        certificate.scope = cert_data.scope
-        certificate.group_id = account.group_id if cert_data.scope == "shared" else None
 
     certificate.updated_at = datetime.now(timezone.utc)
     await db.commit()

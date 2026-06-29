@@ -26,7 +26,6 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
   const notesRef = useRef<HTMLTextAreaElement>(null);
 
   const [certType, setCertType] = useState("id_card");
-  const [scope, setScope] = useState("shared");
   const [typeFields, setTypeFields] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -38,7 +37,6 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
       setError("");
       if (isEdit && cert) {
         setCertType(cert.cert_type);
-        setScope(cert.scope);
         let parsedData: Record<string, any> = {};
         try { if (cert.data) parsedData = JSON.parse(cert.data); } catch { /* ignore */ }
         const fields: Record<string, string> = {};
@@ -49,7 +47,6 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
         setTypeFields(fields);
       } else {
         setCertType("id_card");
-        setScope("shared");
         setTypeFields({});
       }
     }
@@ -88,7 +85,6 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
         cert_number: certNumber,
         data: typeFields,
         notes,
-        scope,
       };
 
       if (isEdit && cert) {
@@ -203,20 +199,6 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
             <textarea ref={notesRef} rows={2} defaultValue={isEdit ? cert?.notes ?? "" : ""}
               placeholder="选填"
               className="flex w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50 resize-none" />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium text-foreground mb-1.5">{'可见范围'}</label>
-            <div className="flex gap-2">
-              {[{ value: "personal", label: "个人" }, { value: "shared", label: "共享" }].map((s) => (
-                <button key={s.value} type="button" onClick={() => setScope(s.value)}
-                  className={`flex-1 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all duration-200 ${
-                    scope === s.value
-                      ? "bg-blue-100 text-blue-600 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800/30"
-                      : "bg-background text-muted-foreground border-border hover:border-primary/40"
-                  }`}>{s.label}</button>
-              ))}
-            </div>
           </div>
 
           {error && <p className="text-sm text-destructive font-medium">{error}</p>}

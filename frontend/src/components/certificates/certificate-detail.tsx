@@ -86,11 +86,6 @@ export function CertificateDetail({ certId, onClose, onUpdate, types }: Certific
                   <h3 className="text-lg font-bold text-foreground">{cert.name}</h3>
                   <p className="text-sm text-muted-foreground mt-0.5">{typeLabel} · {cert.owner_name}</p>
                 </div>
-                <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
-                  cert.scope === "personal"
-                    ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                    : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                }`}>{cert.scope === "personal" ? "个人" : "共享"}</span>
               </div>
 
               <div className="p-3 rounded-lg bg-muted/50 border border-border/50">

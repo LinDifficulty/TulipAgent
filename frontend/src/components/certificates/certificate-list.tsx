@@ -169,17 +169,6 @@ export function CertificateList() {
                         </div>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                      <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full whitespace-nowrap border ${
-                        cert.scope === "personal"
-                          ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                          : cert.created_by === String(account?.id)
-                          ? "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                          : "bg-teal-100 text-teal-600 border-teal-300 dark:bg-teal-900/30 dark:text-teal-400 dark:border-teal-700"
-                      }`}>
-                        {cert.scope === "personal" ? "个人" : cert.created_by === String(account?.id) ? "共享" : "组内共享"}
-                      </span>
-                    </div>
                   </div>
                 );
               })}
