@@ -3,8 +3,9 @@
 import { useRef, useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
-import { FileText, X, Image, Upload } from "lucide-react";
+import { FileText, X, Image, Upload, Calendar } from "lucide-react";
 import { createCertificate, updateCertificate, uploadCertificatePhotos, CertificateData, CertTypeConfig } from "@/lib/api";
+import { DatePicker } from "@/components/ui/date-time-picker";
 import { useAuth } from "@/contexts/auth-context";
 
 interface CertificateDialogProps {
@@ -30,6 +31,7 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
   const [photoFiles, setPhotoFiles] = useState<File[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [datePickerField, setDatePickerField] = useState<string | null>(null);
 
   const activeType = types.find((t) => t.key === certType);
 
@@ -193,8 +195,19 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
                     <textarea value={typeFields[field.key] || ""}
                       onChange={(e) => handleFieldChange(field.key, e.target.value)} rows={2}
                       className="flex w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50 resize-none" />
+                  ) : field.type === "date" ? (
+                    <button
+                      type="button"
+                      onClick={() => setDatePickerField(field.key)}
+                      className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50 items-center gap-2"
+                    >
+                      <Calendar className="h-4 w-4 text-muted-foreground shrink-0" />
+                      <span className={typeFields[field.key] ? "text-foreground" : "text-muted-foreground/50"}>
+                        {typeFields[field.key] || "选择日期"}
+                      </span>
+                    </button>
                   ) : (
-                    <input type={field.type === "date" ? "date" : "text"}
+                    <input type="text"
                       value={typeFields[field.key] || ""}
                       onChange={(e) => handleFieldChange(field.key, e.target.value)}
                       className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50" />
@@ -243,6 +256,16 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
             <Button type="submit" disabled={submitting}>{submitting ? "保存中..." : isEdit ? "保存" : "添加"}</Button>
           </div>
         </form>
+
+        {/* DatePicker (renders inside dialog, Portal handles stacking) */}
+        <DatePicker
+          open={datePickerField !== null}
+          onClose={() => setDatePickerField(null)}
+          onConfirm={(dateStr) => {
+            if (datePickerField) handleFieldChange(datePickerField, dateStr);
+          }}
+          defaultValue={datePickerField ? typeFields[datePickerField] || undefined : undefined}
+        />
       </div>
     </div>
   );
