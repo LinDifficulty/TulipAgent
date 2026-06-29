@@ -1,10 +1,15 @@
 """证件档案 API 路由"""
 
 import json
+import os
+import uuid
+import shutil
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +19,7 @@ from ..models import Certificate
 from ..models.account import Account
 from ..auth import get_current_account
 from ..certificate_types import get_all_certificate_types, get_certificate_type_config
+from ..config import get_settings
 
 router = APIRouter(prefix="/api/certificates", tags=["certificates"])
 
@@ -179,6 +185,140 @@ async def delete_certificate(
     if not is_owner and not is_admin:
         raise HTTPException(status_code=403, detail="无权删除此证件")
 
+    # 删除关联的照片文件
+    photo_dir = _get_photo_dir(certificate_id)
+    if photo_dir.exists():
+        shutil.rmtree(photo_dir)
+
     await db.delete(certificate)
     await db.commit()
     return {"status": "ok", "message": f"已删除证件「{certificate.name}」"}
+
+
+# ── 照片管理 ────────────────────────────────────────────────────────────
+
+def _get_photo_dir(certificate_id: int) -> Path:
+    """获取证件照片存储目录"""
+    settings = get_settings()
+    return Path(settings.FILES_DIR) / "certificate_photos" / str(certificate_id)
+
+
+@router.post("/{certificate_id}/photos")
+async def upload_photos(
+    certificate_id: int,
+    files: list[UploadFile] = File(...),
+    account: Account = Depends(get_current_account),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传证件照片"""
+    certificate = await db.get(Certificate, certificate_id)
+    if not certificate:
+        raise HTTPException(status_code=404, detail="证件不存在")
+
+    if certificate.created_by != str(account.id) and account.role != "admin":
+        raise HTTPException(status_code=403, detail="无权上传照片")
+
+    # 确保目录存在
+    photo_dir = _get_photo_dir(certificate_id)
+    photo_dir.mkdir(parents=True, exist_ok=True)
+
+    # 解析现有附件列表
+    existing = []
+    if certificate.attachments:
+        try:
+            existing = json.loads(certificate.attachments)
+        except json.JSONDecodeError:
+            existing = []
+
+    saved_files = []
+    for file in files:
+        if not file.filename:
+            continue
+        # 生成唯一文件名，保留原始扩展名
+        ext = Path(file.filename).suffix or ".jpg"
+        unique_name = f"{uuid.uuid4().hex}{ext}"
+        file_path = photo_dir / unique_name
+
+        content = await file.read()
+        file_path.write_bytes(content)
+        saved_files.append(unique_name)
+
+    existing.extend(saved_files)
+    certificate.attachments = json.dumps(existing, ensure_ascii=False)
+    certificate.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    return {"status": "ok", "files": saved_files, "all": existing}
+
+
+@router.get("/photos/{certificate_id}/{filename}")
+async def get_photo(
+    certificate_id: int,
+    filename: str,
+    token: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """获取证件照片（支持 ?token= 用于 img 标签）"""
+    # 验证 token
+    if not token:
+        raise HTTPException(status_code=401, detail="未提供认证令牌")
+    result = await db.execute(select(Account).where(Account.token == token))
+    account = result.scalar_one_or_none()
+    if not account:
+        raise HTTPException(status_code=401, detail="无效的认证令牌")
+
+    certificate = await db.get(Certificate, certificate_id)
+    if not certificate:
+        raise HTTPException(status_code=404, detail="证件不存在")
+
+    if certificate.created_by != str(account.id):
+        raise HTTPException(status_code=403, detail="无权查看照片")
+
+    file_path = _get_photo_dir(certificate_id) / filename
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="照片不存在")
+
+    return FileResponse(file_path)
+
+
+@router.delete("/{certificate_id}/photos/{filename}")
+async def delete_photo(
+    certificate_id: int,
+    filename: str,
+    account: Account = Depends(get_current_account),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除证件照片"""
+    certificate = await db.get(Certificate, certificate_id)
+    if not certificate:
+        raise HTTPException(status_code=404, detail="证件不存在")
+
+    if certificate.created_by != str(account.id) and account.role != "admin":
+        raise HTTPException(status_code=403, detail="无权删除照片")
+
+    # 删除文件
+    file_path = _get_photo_dir(certificate_id) / filename
+    if file_path.exists():
+        file_path.unlink()
+
+    # 更新附件列表
+    existing = []
+    if certificate.attachments:
+        try:
+            existing = json.loads(certificate.attachments)
+        except json.JSONDecodeError:
+            existing = []
+    existing = [f for f in existing if f != filename]
+    certificate.attachments = json.dumps(existing, ensure_ascii=False) if existing else None
+    certificate.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    # 如果目录为空则删除
+    photo_dir = _get_photo_dir(certificate_id)
+    try:
+        if photo_dir.exists() and not any(photo_dir.iterdir()):
+            photo_dir.rmdir()
+    except OSError:
+        pass
+
+    return {"status": "ok", "message": f"已删除照片 {filename}"}

@@ -1069,3 +1069,56 @@ export async function deleteCertificate(id: number): Promise<void> {
     throw new Error(err.detail || "删除证件失败");
   }
 }
+
+/** 获取证件照片的访问 URL */
+export function getCertificatePhotoUrl(certId: number, filename: string): string {
+  const token = getToken();
+  return `${API_BASE}/api/certificates/photos/${certId}/${filename}?token=${token || ""}`;
+}
+
+/** 上传证件照片 */
+export async function uploadCertificatePhotos(
+  certId: number,
+  files: File[]
+): Promise<{ files: string[]; all: string[] }> {
+  const formData = new FormData();
+  files.forEach((f) => formData.append("files", f));
+
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const response = await fetch(`${API_BASE}/api/certificates/${certId}/photos`, {
+    method: "POST",
+    headers,
+    body: formData,
+  });
+
+  if (response.status === 401) {
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("tulip_token");
+      window.location.href = "/login";
+    }
+    throw new Error("认证已过期，请重新登录");
+  }
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "上传照片失败");
+  }
+  return response.json();
+}
+
+/** 删除证件照片 */
+export async function deleteCertificatePhoto(
+  certId: number,
+  filename: string
+): Promise<void> {
+  const response = await authFetch(
+    `${API_BASE}/api/certificates/${certId}/photos/${filename}`,
+    { method: "DELETE", headers: authHeaders() }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "删除照片失败");
+  }
+}

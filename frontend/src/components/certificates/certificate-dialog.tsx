@@ -3,8 +3,8 @@
 import { useRef, useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
-import { FileText, X } from "lucide-react";
-import { createCertificate, updateCertificate, CertificateData, CertTypeConfig } from "@/lib/api";
+import { FileText, X, Image, Upload } from "lucide-react";
+import { createCertificate, updateCertificate, uploadCertificatePhotos, CertificateData, CertTypeConfig } from "@/lib/api";
 import { useAuth } from "@/contexts/auth-context";
 
 interface CertificateDialogProps {
@@ -27,6 +27,7 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
 
   const [certType, setCertType] = useState("id_card");
   const [typeFields, setTypeFields] = useState<Record<string, string>>({});
+  const [photoFiles, setPhotoFiles] = useState<File[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -48,6 +49,7 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
       } else {
         setCertType("id_card");
         setTypeFields({});
+        setPhotoFiles([]);
       }
     }
   }, [open]); // eslint-disable-line
@@ -89,9 +91,17 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
 
       if (isEdit && cert) {
         const updated = await updateCertificate(cert.id, certData);
+        if (photoFiles.length > 0) {
+          const result = await uploadCertificatePhotos(cert.id, photoFiles);
+          updated.attachments = JSON.stringify(result.all);
+        }
         onUpdated(updated);
       } else {
         const created = await createCertificate(certData);
+        if (photoFiles.length > 0) {
+          const result = await uploadCertificatePhotos(created.id, photoFiles);
+          created.attachments = JSON.stringify(result.all);
+        }
         onCreated(created);
       }
       onClose();
@@ -193,6 +203,31 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
               ))}
             </div>
           )}
+
+          {/* 照片上传 */}
+          <div>
+            <label className="block text-sm font-medium text-foreground mb-1.5">{'证件照片'}</label>
+            <label className="flex items-center gap-2 cursor-pointer px-3 py-2 rounded-lg border border-dashed border-border/60 bg-muted/20 hover:border-primary/40 transition-all duration-200">
+              <Upload className="h-4 w-4 text-muted-foreground" />
+              <span className="text-xs text-muted-foreground">
+                {photoFiles.length > 0 ? `已选择 ${photoFiles.length} 张` : "点击选择照片"}
+              </span>
+              <input
+                type="file"
+                accept="image/*"
+                multiple
+                onChange={(e) => setPhotoFiles(e.target.files ? Array.from(e.target.files) : [])}
+                className="hidden"
+              />
+            </label>
+            {photoFiles.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {photoFiles.map((f, i) => (
+                  <span key={i} className="text-[10px] px-1.5 py-0.5 rounded bg-primary/10 text-primary truncate max-w-[120px]">{f.name}</span>
+                ))}
+              </div>
+            )}
+          </div>
 
           <div>
             <label className="block text-sm font-medium text-foreground mb-1.5">{'备注'}</label>
