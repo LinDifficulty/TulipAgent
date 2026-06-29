@@ -53,7 +53,9 @@ class CertificateResponse(BaseModel):
     data: Optional[str]
     notes: Optional[str]
     attachments: Optional[str]
+    scope: str = "personal"
     created_by: str
+    group_id: Optional[int] = None
     created_at: datetime
     updated_at: Optional[datetime]
 
