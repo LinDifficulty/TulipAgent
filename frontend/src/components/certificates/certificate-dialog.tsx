@@ -158,23 +158,22 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
               className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50" />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-sm font-medium text-foreground mb-1.5">
-                {'持证人'} <span className="text-destructive">*</span>
-              </label>
-              <input ref={ownerNameRef} type="text" defaultValue={isEdit ? cert?.owner_name : ""}
-                placeholder="姓名"
-                className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50" />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-foreground mb-1.5">
-                {'证件编号'} <span className="text-destructive">*</span>
-              </label>
-              <input ref={certNumberRef} type="text" defaultValue={isEdit ? cert?.cert_number : ""}
-                placeholder="编号"
-                className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm font-mono transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50" />
-            </div>
+          <div>
+            <label className="block text-sm font-medium text-foreground mb-1.5">
+              {'持证人'} <span className="text-destructive">*</span>
+            </label>
+            <input ref={ownerNameRef} type="text" defaultValue={isEdit ? cert?.owner_name : ""}
+              placeholder="姓名"
+              className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50" />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-foreground mb-1.5">
+              {'证件编号'} <span className="text-destructive">*</span>
+            </label>
+            <input ref={certNumberRef} type="text" defaultValue={isEdit ? cert?.cert_number : ""}
+              placeholder="编号"
+              className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm font-mono transition-all duration-150 placeholder:text-muted-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50" />
           </div>
 
           {activeType && activeType.fields.length > 0 && (
