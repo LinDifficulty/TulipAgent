@@ -20,8 +20,7 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 const TYPE_COLORS: Record<string, { color: string; bg: string }> = {
   id_card: { color: "text-blue-600 dark:text-blue-400", bg: "bg-blue-100 dark:bg-blue-900/40" },
   bank_card: { color: "text-amber-600 dark:text-amber-400", bg: "bg-amber-100 dark:bg-amber-900/40" },
-  graduation: { color: "text-emerald-600 dark:text-emerald-400", bg: "bg-emerald-100 dark:bg-emerald-900/40" },
-  degree: { color: "text-purple-600 dark:text-purple-400", bg: "bg-purple-100 dark:bg-purple-900/40" },
+  education: { color: "text-emerald-600 dark:text-emerald-400", bg: "bg-emerald-100 dark:bg-emerald-900/40" },
 };
 
 export function CertificateList() {

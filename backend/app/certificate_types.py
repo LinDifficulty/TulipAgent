@@ -27,27 +27,19 @@ CERTIFICATE_TYPES = {
         ],
         "display": "bank_card",
     },
-    "graduation": {
-        "label": "毕业证",
+    "education": {
+        "label": "学历学位",
         "icon": "GraduationCap",
         "fields": [
-            {"key": "school", "label": "毕业院校", "type": "text"},
+            {"key": "school", "label": "学校", "type": "text"},
             {"key": "major", "label": "专业", "type": "text"},
             {"key": "education_level", "label": "学历层次", "type": "text"},
             {"key": "graduation_date", "label": "毕业时间", "type": "date"},
-        ],
-        "display": "graduation",
-    },
-    "degree": {
-        "label": "学位证",
-        "icon": "Award",
-        "fields": [
-            {"key": "awarding_body", "label": "授予单位", "type": "text"},
             {"key": "degree_type", "label": "学位类别", "type": "text"},
             {"key": "discipline", "label": "学科门类", "type": "text"},
             {"key": "award_date", "label": "授予时间", "type": "date"},
         ],
-        "display": "degree",
+        "display": "education",
     },
 }
 

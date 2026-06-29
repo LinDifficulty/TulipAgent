@@ -7,8 +7,7 @@ import { X, Pencil, Image, Upload, Trash2 } from "lucide-react";
 import { getCertificate, CertificateData, CertTypeConfig, getCertificatePhotoUrl, uploadCertificatePhotos, deleteCertificatePhoto } from "@/lib/api";
 import { IdCardCard } from "./templates/id-card-card";
 import { BankCardCard } from "./templates/bank-card-card";
-import { GraduationCard } from "./templates/graduation-card";
-import { DegreeCard } from "./templates/degree-card";
+import { EducationCard } from "./templates/education-card";
 import { CertificateDialog } from "./certificate-dialog";
 
 interface CertificateDetailProps {
@@ -21,8 +20,7 @@ interface CertificateDetailProps {
 const TEMPLATE_MAP: Record<string, React.ComponentType<{ data: Record<string, any> }>> = {
   id_card: IdCardCard,
   bank_card: BankCardCard,
-  graduation: GraduationCard,
-  degree: DegreeCard,
+  education: EducationCard,
 };
 
 export function CertificateDetail({ certId, onClose, onUpdate, types }: CertificateDetailProps) {
