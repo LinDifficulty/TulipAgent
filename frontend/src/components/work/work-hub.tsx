@@ -1,10 +1,10 @@
 ﻿"use client";
 
-import { Calendar, ListTodo, Package, Gift, BookOpen, ArrowRight } from "lucide-react";
+import { Calendar, ListTodo, Package, Gift, BookOpen, Home, ClipboardList, ArrowRight } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 
 interface WorkHubProps {
-  onSelect: (view: "events" | "todos" | "packages" | "anniversaries" | "worklogs") => void;
+  onSelect: (view: "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks") => void;
 }
 
 const FEATURES = [
@@ -47,6 +47,22 @@ const FEATURES = [
     icon: BookOpen,
     color: "text-emerald-600 dark:text-emerald-400",
     bg: "bg-emerald-100 dark:bg-emerald-900/40",
+  },
+  {
+    key: "rentals" as const,
+    label: "租房水电",
+    description: "记录水电读数，计算月度费用",
+    icon: Home,
+    color: "text-amber-600 dark:text-amber-400",
+    bg: "bg-amber-100 dark:bg-amber-900/40",
+  },
+  {
+    key: "tasks" as const,
+    label: "工作任务",
+    description: "管理任务优先级、进度和时间线",
+    icon: ClipboardList,
+    color: "text-blue-600 dark:text-blue-400",
+    bg: "bg-blue-100 dark:bg-blue-900/40",
   },
 ];
 

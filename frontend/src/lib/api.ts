@@ -253,7 +253,7 @@ export interface PackageData {
   id?: number;
   tracking_number: string;
   item_name: string;
-  phone_last4?: string | null;
+  phone?: string | null;
   carrier_code?: string;
   carrier_name?: string;
   status?: string;
@@ -283,7 +283,7 @@ export async function createPackage(pkg: {
   tracking_number: string;
   item_name: string;
   scope?: string;
-  phone_last4?: string;
+  phone?: string;
 }): Promise<PackageData> {
   const response = await authFetch(`${API_BASE}/api/packages/`, {
     method: "POST",
@@ -318,7 +318,7 @@ export async function getPackageDetail(id: number): Promise<PackageDetailData> {
 
 export async function updatePackage(
   id: number,
-  data: { tracking_number?: string; item_name?: string; scope?: string; phone_last4?: string }
+  data: { tracking_number?: string; item_name?: string; scope?: string; phone?: string }
 ): Promise<PackageData> {
   const response = await authFetch(`${API_BASE}/api/packages/${id}`, {
     method: "PUT",
@@ -337,6 +337,10 @@ export async function refreshPackage(id: number): Promise<PackageData> {
     method: "POST",
     headers: authHeaders(),
   });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "刷新快递失败");
+  }
   return response.json();
 }
 
@@ -516,7 +520,7 @@ export async function deleteWorkLogContent(
 
 export async function updateWorkLog(
   id: number,
-  data: { summary?: string; tags?: string }
+  data: { summary?: string; tags?: string; log_date?: string }
 ): Promise<WorkLogData> {
   const response = await authFetch(`${API_BASE}/api/work-logs/${id}`, {
     method: "PUT",
@@ -536,6 +540,146 @@ export async function deleteWorkLog(id: number): Promise<void> {
     headers: authHeaders(),
   });
 }
+// 租房水电 API
+export interface MeterReadingData {
+  id: number;
+  reading_date: string;
+  electricity_reading: number;
+  cold_water_reading: number;
+  hot_water_reading: number;
+  notes?: string;
+  created_by: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface MonthlyUsageItem {
+  year: number;
+  month: number;
+  electricity_usage: number;
+  electricity_cost: number;
+  cold_water_usage: number;
+  cold_water_cost: number;
+  hot_water_usage: number;
+  hot_water_cost: number;
+  total_cost: number;
+}
+
+export interface MonthlyRentalSummary {
+  months: MonthlyUsageItem[];
+  config: {
+    electricity_price: number;
+    cold_water_price: number;
+    hot_water_price: number;
+  };
+}
+
+export async function createMeterReading(data: {
+  reading_date: string;
+  electricity_reading: number;
+  cold_water_reading: number;
+  hot_water_reading: number;
+  notes?: string;
+}): Promise<MeterReadingData> {
+  const response = await authFetch(`${API_BASE}/api/rentals/readings`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "添加抄表记录失败");
+  }
+  return response.json();
+}
+
+export async function getMeterReadings(params?: {
+  start_date?: string;
+  end_date?: string;
+  limit?: number;
+}): Promise<MeterReadingData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.start_date) searchParams.set("start_date", params.start_date);
+  if (params?.end_date) searchParams.set("end_date", params.end_date);
+  if (params?.limit) searchParams.set("limit", String(params.limit));
+
+  const response = await authFetch(`${API_BASE}/api/rentals/readings/?${searchParams}`, {
+    headers: authHeaders(),
+  });
+  return response.json();
+}
+
+export async function updateMeterReading(
+  id: number,
+  data: {
+    reading_date?: string;
+    electricity_reading?: number;
+    cold_water_reading?: number;
+    hot_water_reading?: number;
+    notes?: string;
+  }
+): Promise<MeterReadingData> {
+  const response = await authFetch(`${API_BASE}/api/rentals/readings/${id}`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "更新抄表记录失败");
+  }
+  return response.json();
+}
+
+export async function deleteMeterReading(id: number): Promise<void> {
+  await authFetch(`${API_BASE}/api/rentals/readings/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+}
+
+export async function getMonthlyRentalSummary(year?: number): Promise<MonthlyRentalSummary> {
+  const searchParams = new URLSearchParams();
+  if (year) searchParams.set("year", String(year));
+
+  const response = await authFetch(`${API_BASE}/api/rentals/monthly-summary?${searchParams}`, {
+    headers: authHeaders(),
+  });
+  return response.json();
+}
+
+export async function getRentalConfig(): Promise<{
+  electricity_price: number;
+  cold_water_price: number;
+  hot_water_price: number;
+}> {
+  const response = await authFetch(`${API_BASE}/api/rentals/config`, {
+    headers: authHeaders(),
+  });
+  return response.json();
+}
+
+export async function updateRentalConfig(data: {
+  electricity_price?: number;
+  cold_water_price?: number;
+  hot_water_price?: number;
+}): Promise<{
+  electricity_price: number;
+  cold_water_price: number;
+  hot_water_price: number;
+}> {
+  const response = await authFetch(`${API_BASE}/api/rentals/config`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "更新单价配置失败");
+  }
+  return response.json();
+}
+
 // 个人资料 API
 export async function updateMyProfile(data: {
   nickname?: string;
@@ -552,6 +696,82 @@ export async function updateMyProfile(data: {
     throw new Error(err.detail || "更新个人资料失败");
   }
   return response.json();
+}
+
+// 工作任务 API
+export interface TaskData {
+  id: number;
+  content: string;
+  start_date: string;
+  end_date?: string | null;
+  priority: string;
+  progress: number;
+  created_by: string;
+  group_id?: number | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export async function createTask(data: {
+  content: string;
+  start_date?: string;
+  end_date?: string;
+  priority?: string;
+  progress?: number;
+}): Promise<TaskData> {
+  const response = await authFetch(`${API_BASE}/api/tasks/`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "创建工作任务失败");
+  }
+  return response.json();
+}
+
+export async function getTasks(params?: {
+  priority?: string;
+  limit?: number;
+}): Promise<TaskData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.priority) searchParams.set("priority", params.priority);
+  if (params?.limit) searchParams.set("limit", String(params.limit));
+
+  const response = await authFetch(`${API_BASE}/api/tasks/?${searchParams}`, {
+    headers: authHeaders(),
+  });
+  return response.json();
+}
+
+export async function updateTask(
+  id: number,
+  data: {
+    content?: string;
+    start_date?: string;
+    end_date?: string;
+    priority?: string;
+    progress?: number;
+  }
+): Promise<TaskData> {
+  const response = await authFetch(`${API_BASE}/api/tasks/${id}`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "更新工作任务失败");
+  }
+  return response.json();
+}
+
+export async function deleteTask(id: number): Promise<void> {
+  await authFetch(`${API_BASE}/api/tasks/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
 }
 
 // 管理后台 API
@@ -729,5 +949,127 @@ export async function adminRemoveGroupMember(
   if (!res.ok) {
     const err = await res.json();
     throw new Error(err.detail || "移除成员失败");
+  }
+}
+
+// 证件档案 API
+
+export interface CertField {
+  key: string;
+  label: string;
+  type: "text" | "date" | "select" | "textarea";
+  options?: string[];
+  required?: boolean;
+}
+
+export interface CertTypeConfig {
+  key: string;
+  label: string;
+  icon: string;
+  fields: CertField[];
+}
+
+export interface CertificateData {
+  id: number;
+  cert_type: string;
+  name: string;
+  owner_name: string;
+  cert_number: string;
+  data: string | null;
+  notes: string | null;
+  attachments: string | null;
+  scope: string;
+  created_by: string;
+  group_id: number | null;
+  created_at: string;
+  updated_at: string | null;
+}
+
+export async function getCertificateTypes(): Promise<CertTypeConfig[]> {
+  const response = await authFetch(`${API_BASE}/api/certificates/types`, {
+    headers: authHeaders(),
+  });
+  const data = await response.json();
+  return data.types;
+}
+
+export async function createCertificate(data: {
+  cert_type: string;
+  name: string;
+  owner_name: string;
+  cert_number: string;
+  data?: Record<string, any>;
+  notes?: string;
+  attachments?: string;
+  scope?: string;
+}): Promise<CertificateData> {
+  const response = await authFetch(`${API_BASE}/api/certificates/`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "创建证件失败");
+  }
+  return response.json();
+}
+
+export async function getCertificates(params?: {
+  cert_type?: string;
+}): Promise<CertificateData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.cert_type) searchParams.set("cert_type", params.cert_type);
+
+  const response = await authFetch(`${API_BASE}/api/certificates/?${searchParams}`, {
+    headers: authHeaders(),
+  });
+  return response.json();
+}
+
+export async function getCertificate(id: number): Promise<CertificateData> {
+  const response = await authFetch(`${API_BASE}/api/certificates/${id}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "获取证件失败");
+  }
+  return response.json();
+}
+
+export async function updateCertificate(
+  id: number,
+  data: {
+    cert_type?: string;
+    name?: string;
+    owner_name?: string;
+    cert_number?: string;
+    data?: Record<string, any>;
+    notes?: string;
+    attachments?: string;
+    scope?: string;
+  }
+): Promise<CertificateData> {
+  const response = await authFetch(`${API_BASE}/api/certificates/${id}`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "更新证件失败");
+  }
+  return response.json();
+}
+
+export async function deleteCertificate(id: number): Promise<void> {
+  const response = await authFetch(`${API_BASE}/api/certificates/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "删除证件失败");
   }
 }
