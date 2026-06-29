@@ -9,8 +9,12 @@ from .account import Account
 from .anniversary import Anniversary
 from .work_log import WorkLog
 from .memory import Memory
+from .rental import MeterReading
+from .task import Task
+from .certificate import Certificate
 
 __all__ = [
     "User", "Event", "Todo", "Package", "Conversation",
     "UserGroup", "Account", "Anniversary", "WorkLog", "Memory",
+    "MeterReading", "Task", "Certificate",
 ]

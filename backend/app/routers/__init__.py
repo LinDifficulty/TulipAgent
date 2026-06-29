@@ -5,10 +5,13 @@ from .todos import router as todos_router
 from .packages import router as packages_router
 from .anniversaries import router as anniversaries_router
 from .work_logs import router as work_logs_router
+from .rentals import router as rentals_router
+from .tasks import router as tasks_router
 from .llm import router as llm_router
 from .auth import router as auth_router
 from .admin import router as admin_router
 from .memory import router as memory_router
+from .certificates import router as certificates_router
 
 __all__ = [
     "chat_router",
@@ -17,8 +20,11 @@ __all__ = [
     "packages_router",
     "anniversaries_router",
     "work_logs_router",
+    "rentals_router",
+    "tasks_router",
     "llm_router",
     "auth_router",
     "admin_router",
     "memory_router",
+    "certificates_router",
 ]
