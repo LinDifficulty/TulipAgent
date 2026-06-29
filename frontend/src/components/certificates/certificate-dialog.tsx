@@ -40,6 +40,7 @@ export function CertificateDialog({ open, cert, onClose, onCreated, onUpdated, t
       setError("");
       if (isEdit && cert) {
         setCertType(cert.cert_type);
+        setPhotoFiles([]);
         let parsedData: Record<string, any> = {};
         try { if (cert.data) parsedData = JSON.parse(cert.data); } catch { /* ignore */ }
         const fields: Record<string, string> = {};
