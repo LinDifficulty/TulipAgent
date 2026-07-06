@@ -142,6 +142,8 @@ async def update_todo(
         todo.completed = todo_data.completed
         if todo_data.completed:
             todo.completed_at = datetime.now(timezone.utc)
+        else:
+            todo.completed_at = None
     if todo_data.scope is not None:
         todo.scope = todo_data.scope
         todo.group_id = account.group_id if todo_data.scope == "shared" else None

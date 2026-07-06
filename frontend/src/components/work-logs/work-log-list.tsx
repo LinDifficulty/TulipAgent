@@ -35,7 +35,7 @@ export function WorkLogList() {
 
   // 添加/编辑对话框
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [editData, setEditData] = useState<{ logId: number; index: number; content: string } | null>(null);
+  const [editData, setEditData] = useState<{ logId: number; index: number; content: string; logDate: string } | null>(null);
 
   // 日期选择器
   const [weekPickerOpen, setWeekPickerOpen] = useState(false);
@@ -132,8 +132,8 @@ export function WorkLogList() {
   };
 
   // 打开编辑对话框
-  const handleStartEdit = (logId: number, index: number, content: string) => {
-    setEditData({ logId, index, content });
+  const handleStartEdit = (logId: number, index: number, content: string, logDate: string) => {
+    setEditData({ logId, index, content, logDate });
     setDialogOpen(true);
   };
 
@@ -379,7 +379,7 @@ export function WorkLogList() {
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 hover:bg-primary/10 hover:text-primary"
-                          onClick={() => handleStartEdit(log.id, item.index, item.content)}
+                          onClick={() => handleStartEdit(log.id, item.index, item.content, log.log_date)}
                         >
                           <Pencil className="h-3 w-3" />
                         </Button>

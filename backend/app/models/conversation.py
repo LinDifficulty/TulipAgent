@@ -1,5 +1,5 @@
 """对话历史模型"""
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 from sqlalchemy import String, DateTime, Integer, Text, JSON
 from sqlalchemy.orm import Mapped, mapped_column
@@ -21,7 +21,7 @@ class Conversation(Base):
     # 会话ID (用于多轮对话)
     session_id: Mapped[str] = mapped_column(String(50), nullable=False)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     def __repr__(self):
         return f"<Conversation {self.id}: {self.user_id}>"

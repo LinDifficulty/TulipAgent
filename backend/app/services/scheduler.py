@@ -18,12 +18,10 @@ scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
 
 
 async def refresh_all_packages():
-    """刷新所有未签收的快递状态"""
+    """刷新所有快递状态（包括已签收和查询失败的）"""
     async with async_session_factory() as session:
-        # 查询所有未签收的快递
-        query = select(Package).where(
-            Package.status.notin_(["已签收", "查询失败"])
-        )
+        # 查询所有快递（不再排除任何状态，确保数据始终是最新的）
+        query = select(Package)
         result = await session.execute(query)
         packages = result.scalars().all()
 
@@ -31,12 +29,12 @@ async def refresh_all_packages():
             logger.info("没有需要刷新的快递")
             return
 
-        logger.info(f"开始刷新 {len(packages)} 个快递的状态...")
+        logger.info(f"开始刷新全部 {len(packages)} 个快递的状态...")
 
         refreshed = 0
         for pkg in packages:
             try:
-                data = await refresh_package_status(pkg.carrier_code or "unknown", pkg.tracking_number, pkg.phone_last4)
+                data = await refresh_package_status(pkg.carrier_code or "unknown", pkg.tracking_number, pkg.phone)
                 pkg.status = data["status"]
                 pkg.last_update = data["last_update"]
                 pkg.tracking_info = json.dumps(data["tracking_info"], ensure_ascii=False)
@@ -54,10 +52,10 @@ def start_scheduler():
     if scheduler.running:
         return
 
-    # 每30分钟刷新一次快递状态
+    # 每60分钟刷新一次快递状态
     scheduler.add_job(
         refresh_all_packages,
-        trigger=IntervalTrigger(minutes=30),
+        trigger=IntervalTrigger(minutes=60),
         id="refresh_packages",
         name="刷新快递状态",
         replace_existing=True,
@@ -65,7 +63,7 @@ def start_scheduler():
     )
 
     scheduler.start()
-    logger.info("定时任务调度器已启动，每30分钟自动刷新快递状态")
+    logger.info("定时任务调度器已启动，每60分钟自动刷新全部快递状态")
 
 
 def stop_scheduler():

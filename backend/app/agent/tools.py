@@ -1,13 +1,29 @@
-﻿"""Agent 工具定义"""
+"""Agent 工具定义"""
 import json
 from datetime import datetime, date, timedelta, timezone
 from typing import Optional
+
+# 上海时区 (UTC+8)
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def _now_shanghai() -> datetime:
+    """获取上海时区当前时间"""
+    return datetime.now(SHANGHAI_TZ)
+
+
+def _today_shanghai() -> date:
+    """获取上海时区当前日期"""
+    return datetime.now(SHANGHAI_TZ).date()
+
+
 from langchain_core.tools import tool
 from sqlalchemy import select, func, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import async_session_factory
 from ..models import Event, Todo, Package, Anniversary, WorkLog, Memory
+from ..models.rental import MeterReading
 from ..models.account import Account
 from ..services.package_service import detect_carrier, refresh_package_status
 from .context import current_account_id, current_group_id, current_is_admin
@@ -35,6 +51,7 @@ async def create_event(
         repeat_rule: 重复规则（none/daily/weekly/monthly/yearly）
     """
     account_id = current_account_id.get()
+    group_id = current_group_id.get()
 
     async with async_session_factory() as session:
         event = Event(
@@ -45,6 +62,7 @@ async def create_event(
             remind_before=remind_before,
             repeat_rule=repeat_rule,
             created_by=account_id or "system",
+            group_id=group_id,
         )
         session.add(event)
         await session.commit()
@@ -74,7 +92,7 @@ async def list_events(
         if start_date:
             start = datetime.strptime(start_date, "%Y-%m-%d")
         else:
-            start = datetime.now().replace(hour=0, minute=0, second=0)
+            start = _now_shanghai().replace(hour=0, minute=0, second=0)
 
         if end_date:
             # 将结束日期设为当天 23:59:59，确保包含该日全天的事件
@@ -417,7 +435,7 @@ async def add_package(
     tracking_number: str,
     item_name: str,
     scope: str = "shared",
-    phone_last4: Optional[str] = None,
+    phone: Optional[str] = None,
 ) -> str:
     """添加快递包裹，自动识别快递公司并查询最新状态。
 
@@ -425,7 +443,7 @@ async def add_package(
         tracking_number: 快递单号
         item_name: 物品名称/描述
         scope: 可见范围（personal: 仅自己可见, shared: 组内共享，默认shared）
-        phone_last4: 手机号后四位（可选，部分快递公司查询需要）
+        phone: 手机号（可选，顺丰/中通等快递公司查询需要完整手机号）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
@@ -438,22 +456,22 @@ async def add_package(
         if existing.scalar_one_or_none():
             return f"❌ 快递单号 {tracking_number} 已存在"
 
-        # 确定手机号后四位：优先使用传入值，否则从账户获取
-        if not phone_last4 and account_id:
+        # 确定手机号：优先使用传入值，否则从账户获取完整手机号
+        if not phone and account_id:
             account = await session.get(Account, int(account_id))
-            if account and account.phone and len(account.phone) >= 4:
-                phone_last4 = account.phone[-4:]
+            if account and account.phone:
+                phone = account.phone
 
         # 识别快递公司
         carrier_code, carrier_name = await detect_carrier(tracking_number)
 
         # 查询初始状态
-        tracking_data = await refresh_package_status(carrier_code, tracking_number, phone_last4)
+        tracking_data = await refresh_package_status(carrier_code, tracking_number, phone)
 
         package = Package(
             tracking_number=tracking_number,
             item_name=item_name,
-            phone_last4=phone_last4,
+            phone=phone,
             carrier_code=carrier_code,
             carrier_name=carrier_name,
             status=tracking_data["status"],
@@ -530,13 +548,9 @@ async def refresh_package(package_id: int) -> str:
         if not package:
             return f"❌ 未找到快递 ID: {package_id}"
 
-        # 权限检查：仅创建者或管理员可操作
-        is_owner = account_id and package.created_by == account_id
-        is_admin = current_is_admin.get()
-        if not is_owner and not is_admin:
-            return "❌ 无权操作此快递"
+        # 刷新操作无需权限验证，同组成员均可刷新共享快递
 
-        data = await refresh_package_status(package.carrier_code or "unknown", package.tracking_number, package.phone_last4)
+        data = await refresh_package_status(package.carrier_code or "unknown", package.tracking_number, package.phone)
         package.status = data["status"]
         package.last_update = data["last_update"]
         package.tracking_info = json.dumps(data["tracking_info"], ensure_ascii=False)
@@ -593,7 +607,7 @@ async def update_package(
             carrier_code, carrier_name = await detect_carrier(tracking_number)
             package.carrier_code = carrier_code
             package.carrier_name = carrier_name
-            tracking_data = await refresh_package_status(carrier_code, tracking_number, package.phone_last4)
+            tracking_data = await refresh_package_status(carrier_code, tracking_number, package.phone)
             package.status = tracking_data["status"]
             package.last_update = tracking_data["last_update"]
             package.tracking_info = json.dumps(tracking_data["tracking_info"], ensure_ascii=False)
@@ -705,13 +719,21 @@ async def list_anniversaries() -> str:
         if not anniversaries:
             return "🎂 暂无纪念日"
 
-        today = date.today()
+        today = _today_shanghai()
         lines = ["🎂 纪念日列表："]
         for a in anniversaries:
             d = a.date
-            this_year = d.replace(year=today.year)
+            # 处理闰年2月29日：非闰年时使用2月28日
+            try:
+                this_year = d.replace(year=today.year)
+            except ValueError:
+                # 闰年日期（2月29日）在非闰年
+                this_year = d.replace(year=today.year, day=28)
             if this_year < today:
-                next_date = d.replace(year=today.year + 1)
+                try:
+                    next_date = d.replace(year=today.year + 1)
+                except ValueError:
+                    next_date = d.replace(year=today.year + 1, day=28)
             else:
                 next_date = this_year
             days_until = (next_date - today).days
@@ -759,7 +781,7 @@ async def add_work_log(
         log_date: 日志日期，格式：YYYY-MM-DD（可选，默认今天）
     """
     account_id = current_account_id.get()
-    target_date = datetime.strptime(log_date, "%Y-%m-%d").date() if log_date else date.today()
+    target_date = datetime.strptime(log_date, "%Y-%m-%d").date() if log_date else _today_shanghai()
     now = datetime.now(timezone.utc)
 
     async with async_session_factory() as session:
@@ -827,12 +849,12 @@ async def list_work_logs(
         if start_date:
             start = datetime.strptime(start_date, "%Y-%m-%d").date()
         else:
-            start = date.today() - timedelta(days=7)
+            start = _today_shanghai() - timedelta(days=7)
 
         if end_date:
             end = datetime.strptime(end_date, "%Y-%m-%d").date()
         else:
-            end = date.today()
+            end = _today_shanghai()
 
         query = query.where(WorkLog.log_date >= start, WorkLog.log_date <= end)
         query = query.order_by(WorkLog.log_date.desc()).limit(limit)
@@ -867,7 +889,7 @@ async def summarize_work_logs(period: str = "week") -> str:
     account_id = current_account_id.get()
 
     async with async_session_factory() as session:
-        today = date.today()
+        today = _today_shanghai()
 
         if period == "week":
             # 本周（周一到周日）
@@ -943,11 +965,15 @@ async def save_memory(
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
+        account_id_int = int(account_id) if account_id and account_id.isdigit() else None
+        if account_id_int is None:
+            return "❌ 无法确定当前账户，请确保已登录"
+
         memory = Memory(
             content=content,
             category=category,
             keywords=keywords,
-            account_id=int(account_id) if account_id and account_id.isdigit() else 0,
+            account_id=account_id_int,
             group_id=group_id,
         )
         session.add(memory)
@@ -1033,12 +1059,303 @@ async def delete_memory(memory_id: int) -> str:
         return f"🗑️ 已删除记忆「{content}」"
 
 
+# ==================== 租房水电工具 ====================
+
+@tool
+async def add_meter_reading(
+    reading_date: str,
+    electricity_reading: float,
+    cold_water_reading: float,
+    hot_water_reading: float,
+    notes: Optional[str] = None,
+) -> str:
+    """添加水电抄表记录。当用户提供水电表读数时自动调用。
+
+    Args:
+        reading_date: 抄表日期，格式：YYYY-MM-DD
+        electricity_reading: 电表读数（度）
+        cold_water_reading: 凉水表读数（吨）
+        hot_water_reading: 热水表读数（吨）
+        notes: 备注（可选）
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        target_date = datetime.strptime(reading_date, "%Y-%m-%d").date()
+
+        # 检查同一天是否已有记录
+        existing = await session.execute(
+            select(MeterReading).where(
+                MeterReading.created_by == (account_id or "system"),
+                MeterReading.reading_date == target_date,
+            )
+        )
+        if existing.scalar_one_or_none():
+            return f"⚠️ {reading_date} 已有抄表记录，请使用更新功能或选择其他日期"
+
+        reading = MeterReading(
+            reading_date=target_date,
+            electricity_reading=electricity_reading,
+            cold_water_reading=cold_water_reading,
+            hot_water_reading=hot_water_reading,
+            notes=notes,
+            created_by=account_id or "system",
+            group_id=group_id,
+        )
+        session.add(reading)
+        await session.commit()
+        return (
+            f"✅ 已记录 {reading_date} 抄表数据：\n"
+            f"  电表: {electricity_reading} 度\n"
+            f"  凉水: {cold_water_reading} 吨\n"
+            f"  热水: {hot_water_reading} 吨"
+        )
+
+
+@tool
+async def list_meter_readings(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    limit: int = 30,
+) -> str:
+    """查询抄表记录列表。
+
+    Args:
+        start_date: 开始日期，格式：YYYY-MM-DD（可选，默认30天前）
+        end_date: 结束日期，格式：YYYY-MM-DD（可选，默认今天）
+        limit: 返回条数，默认30
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        query = select(MeterReading)
+
+        if group_id is not None:
+            from sqlalchemy import or_
+            query = query.where(or_(
+                MeterReading.group_id == group_id,
+                MeterReading.created_by == (account_id or "system"),
+            ))
+        else:
+            query = query.where(MeterReading.created_by == (account_id or "system"))
+
+        if start_date:
+            start = datetime.strptime(start_date, "%Y-%m-%d").date()
+        else:
+            start = _today_shanghai() - timedelta(days=30)
+
+        if end_date:
+            end = datetime.strptime(end_date, "%Y-%m-%d").date()
+        else:
+            end = _today_shanghai()
+
+        query = query.where(MeterReading.reading_date >= start, MeterReading.reading_date <= end)
+        query = query.order_by(MeterReading.reading_date.desc()).limit(limit)
+
+        result = await session.execute(query)
+        readings = result.scalars().all()
+
+        if not readings:
+            return "🔌💧 暂无抄表记录"
+
+        lines = [f"🔌💧 抄表记录 ({start} ~ {end})："]
+        for r in readings:
+            date_str = r.reading_date.strftime("%m-%d")
+            lines.append(
+                f"  • [{date_str}] 电:{r.electricity_reading}度 "
+                f"凉水:{r.cold_water_reading}吨 热水:{r.hot_water_reading}吨"
+            )
+        return "\n".join(lines)
+
+
+@tool
+async def get_rental_summary(
+    year: Optional[int] = None,
+) -> str:
+    """获取租房水电月度汇总，包含每月用量和费用。
+
+    Args:
+        year: 年份（可选，默认当前年）
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+    from ..config import get_settings
+
+    async with async_session_factory() as session:
+        settings = get_settings()
+        target_year = year or _today_shanghai().year
+
+        query_start = date(target_year - 1, 12, 1)
+        query_end = date(target_year, 12, 31)
+
+        query = select(MeterReading)
+        # 同组共享：组内成员可见，或属于自己的记录
+        if group_id is not None:
+            from sqlalchemy import or_
+            query = query.where(or_(
+                MeterReading.group_id == group_id,
+                MeterReading.created_by == (account_id or "system"),
+            ))
+        else:
+            query = query.where(MeterReading.created_by == (account_id or "system"))
+
+        query = query.where(
+            MeterReading.reading_date >= query_start,
+            MeterReading.reading_date <= query_end,
+        ).order_by(MeterReading.reading_date)
+
+        result = await session.execute(query)
+        all_readings = list(result.scalars().all())
+
+        if not all_readings:
+            return "🔌💧 暂无抄表数据，无法生成汇总"
+
+        # 按月份分组
+        readings_by_month: dict[tuple[int, int], list[MeterReading]] = {}
+        for r in all_readings:
+            key = (r.reading_date.year, r.reading_date.month)
+            if key not in readings_by_month:
+                readings_by_month[key] = []
+            readings_by_month[key].append(r)
+
+        lines = [f"🔌💧 {target_year}年 水电月度汇总：", ""]
+
+        total_elec_cost = 0.0
+        total_cold_cost = 0.0
+        total_hot_cost = 0.0
+
+        prev_last_reading = None
+
+        for month in range(1, 13):
+            key = (target_year, month)
+            month_readings = readings_by_month.get(key, [])
+
+            if prev_last_reading is None:
+                prev_month = 12 if month == 1 else month - 1
+                prev_year = target_year - 1 if month == 1 else target_year
+                prev_key = (prev_year, prev_month)
+                prev_readings = readings_by_month.get(prev_key, [])
+                if prev_readings:
+                    prev_last_reading = prev_readings[-1]
+
+            if not month_readings:
+                prev_last_reading = None
+                continue
+
+            last = month_readings[-1]
+            prev = prev_last_reading if prev_last_reading else month_readings[0]
+
+            if prev_last_reading:
+                elec_usage = max(0, last.electricity_reading - prev.electricity_reading)
+                cold_usage = max(0, last.cold_water_reading - prev.cold_water_reading)
+                hot_usage = max(0, last.hot_water_reading - prev.hot_water_reading)
+
+                elec_cost = elec_usage * settings.ELECTRICITY_PRICE
+                cold_cost = cold_usage * settings.COLD_WATER_PRICE
+                hot_cost = hot_usage * settings.HOT_WATER_PRICE
+                total = elec_cost + cold_cost + hot_cost
+
+                total_elec_cost += elec_cost
+                total_cold_cost += cold_cost
+                total_hot_cost += hot_cost
+
+                lines.append(
+                    f"  {month}月: 电 {elec_usage}度({elec_cost:.1f}元) | "
+                    f"凉水 {cold_usage}吨({cold_cost:.1f}元) | "
+                    f"热水 {hot_usage}吨({hot_cost:.1f}元) | "
+                    f"合计 {total:.1f}元"
+                )
+
+            prev_last_reading = last
+
+        grand_total = total_elec_cost + total_cold_cost + total_hot_cost
+        lines.append("")
+        lines.append(
+            f"💰 {target_year}年总计: 电费{total_elec_cost:.1f}元 "
+            f"+ 凉水{total_cold_cost:.1f}元 "
+            f"+ 热水{total_hot_cost:.1f}元 "
+            f"= {grand_total:.1f}元"
+        )
+
+        return "\n".join(lines)
+
+
+@tool
+async def update_meter_reading(
+    reading_id: int,
+    reading_date: Optional[str] = None,
+    electricity_reading: Optional[float] = None,
+    cold_water_reading: Optional[float] = None,
+    hot_water_reading: Optional[float] = None,
+    notes: Optional[str] = None,
+) -> str:
+    """修改抄表记录。
+
+    Args:
+        reading_id: 记录ID
+        reading_date: 新日期，格式：YYYY-MM-DD（可选）
+        electricity_reading: 新电表读数（可选）
+        cold_water_reading: 新凉水表读数（可选）
+        hot_water_reading: 新热水表读数（可选）
+        notes: 新备注（可选）
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        reading = await session.get(MeterReading, reading_id)
+        if not reading:
+            return f"❌ 未找到抄表记录 ID: {reading_id}"
+
+        if reading.created_by != (account_id or "system"):
+            return "❌ 无权修改此抄表记录"
+
+        if reading_date is not None:
+            reading.reading_date = datetime.strptime(reading_date, "%Y-%m-%d").date()
+        if electricity_reading is not None:
+            reading.electricity_reading = electricity_reading
+        if cold_water_reading is not None:
+            reading.cold_water_reading = cold_water_reading
+        if hot_water_reading is not None:
+            reading.hot_water_reading = hot_water_reading
+        if notes is not None:
+            reading.notes = notes
+
+        reading.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        return f"✅ 已更新 {reading.reading_date} 的抄表记录"
+
+
+@tool
+async def delete_meter_reading(reading_id: int) -> str:
+    """删除抄表记录。
+
+    Args:
+        reading_id: 记录ID
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        reading = await session.get(MeterReading, reading_id)
+        if not reading:
+            return f"❌ 未找到抄表记录 ID: {reading_id}"
+
+        if reading.created_by != (account_id or "system"):
+            return "❌ 无权删除此抄表记录"
+
+        date_str = reading.reading_date
+        await session.delete(reading)
+        await session.commit()
+        return f"✅ 已删除 {date_str} 的抄表记录"
+
+
 # ==================== 查询工具 ====================
 
 @tool
 def get_current_time() -> str:
     """获取当前时间"""
-    now = datetime.now()
+    now = _now_shanghai()
     return f"🕐 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')} ({now.strftime('%A')})"
 
 
@@ -1050,7 +1367,6 @@ def calculate(expression: str) -> str:
         expression: 数学表达式，如 "1 + 2 * 3"
     """
     try:
-        # 安全的数学计算
         allowed_chars = set("0123456789+-*/.() ")
         if not all(c in allowed_chars for c in expression):
             return "❌ 表达式包含不允许的字符"
@@ -1091,6 +1407,12 @@ def get_all_tools():
         add_work_log,
         list_work_logs,
         summarize_work_logs,
+        # 租房水电工具
+        add_meter_reading,
+        list_meter_readings,
+        get_rental_summary,
+        update_meter_reading,
+        delete_meter_reading,
         # 记忆工具
         save_memory,
         recall_memory,

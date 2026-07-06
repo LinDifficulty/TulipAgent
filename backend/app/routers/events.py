@@ -89,16 +89,22 @@ async def list_events(
 
     if start_date:
         start = datetime.strptime(start_date, "%Y-%m-%d")
-        query = query.where(Event.start_time >= start)
 
     if end_date:
         # 将结束日期设为当天 23:59:59，确保包含该日全天的事件
         end = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
-        # 同时匹配：事件开始时间在范围内 或 事件有end_time且end_time在范围内（跨天事件）
+
+    # 构建日期过滤条件
+    if start_date and end_date:
+        # 匹配：事件开始时间在范围内 或 事件有end_time且在范围内（跨天事件）
         query = query.where(or_(
-            Event.start_time <= end,
-            Event.end_time >= start if start_date else True,
+            Event.start_time.between(start, end),
+            Event.end_time.between(start, end),
         ))
+    elif start_date:
+        query = query.where(Event.start_time >= start)
+    elif end_date:
+        query = query.where(Event.start_time <= end)
 
     query = query.order_by(Event.start_time)
     result = await db.execute(query)

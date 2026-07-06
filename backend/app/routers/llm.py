@@ -1,10 +1,12 @@
 """LLM 配置 API 路由"""
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 
 from ..agent.llm_factory import get_llm, get_llm_info, LLMFactory
 from ..agent.graph import reset_agent_graph, get_agent_graph
+from ..models.account import Account
+from ..auth import get_current_account
 
 router = APIRouter(prefix="/api/llm", tags=["llm"])
 
@@ -54,8 +56,10 @@ async def list_providers():
 
 
 @router.post("/test", response_model=TestLLMResponse)
-async def test_llm_connection():
-    """测试当前 LLM 连接"""
+async def test_llm_connection(
+    account: Account = Depends(get_current_account),
+):
+    """测试当前 LLM 连接（需要认证）"""
     try:
         llm = get_llm()
         info = get_llm_info()

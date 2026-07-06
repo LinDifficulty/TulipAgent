@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     KUAIDI100_CUSTOMER: str = ""
     KUAIDI100_KEY: str = ""
 
+    # 租房水电单价配置
+    ELECTRICITY_PRICE: float = 1.0    # 电费（元/度）
+    COLD_WATER_PRICE: float = 10.0    # 凉水费（元/吨）
+    HOT_WATER_PRICE: float = 15.0     # 热水费（元/吨）
+
     # 用户配置
     USERS: dict = {
         "user1": {"name": "主人"},

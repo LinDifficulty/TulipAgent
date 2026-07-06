@@ -1,10 +1,10 @@
 ﻿"use client";
 
-import { Calendar, ListTodo, Package, Gift, BookOpen, Home, ClipboardList, FileText, ArrowRight } from "lucide-react";
+import { Calendar, ListTodo, Package, Gift, BookOpen, Home, ClipboardList, ArrowRight } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 
 interface WorkHubProps {
-  onSelect: (view: "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks" | "certificates") => void;
+  onSelect: (view: "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks") => void;
 }
 
 const FEATURES = [
@@ -63,14 +63,6 @@ const FEATURES = [
     icon: ClipboardList,
     color: "text-blue-600 dark:text-blue-400",
     bg: "bg-blue-100 dark:bg-blue-900/40",
-  },
-  {
-    key: "certificates" as const,
-    label: "证件档案",
-    description: "管理身份证、银行卡、毕业证等证件信息",
-    icon: FileText,
-    color: "text-sky-600 dark:text-sky-400",
-    bg: "bg-sky-100 dark:bg-sky-900/40",
   },
 ];
 

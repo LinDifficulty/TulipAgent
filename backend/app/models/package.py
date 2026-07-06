@@ -14,8 +14,8 @@ class Package(Base):
     tracking_number: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
     item_name: Mapped[str] = mapped_column(String(200), nullable=False)
 
-    # 手机号后四位（部分快递公司查询需要）
-    phone_last4: Mapped[Optional[str]] = mapped_column(String(4), nullable=True)
+    # 手机号（部分快递公司查询需要完整手机号）
+    phone: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
     # 快递公司信息
     carrier_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # 如 shunfeng, zhongtong

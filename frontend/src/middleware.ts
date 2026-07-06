@@ -4,7 +4,7 @@ import type { NextRequest } from "next/server";
 // 不需要认证的路径
 const PUBLIC_PATHS = ["/login", "/_next", "/favicon.ico"];
 
-export function proxy(request: NextRequest) {
+export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   // 公开路径直接放行

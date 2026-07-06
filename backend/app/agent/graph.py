@@ -80,7 +80,7 @@ def create_agent_graph():
                         lines.append(f"- [{label}] {m.content}")
                     memory_context = "\n".join(lines)
         except Exception:
-            pass  # 记忆加载失败不影响对话
+            logger.warning("Failed to load memories for context, continuing without them", exc_info=True)
 
         # 构建系统提示
         system_prompt = get_system_prompt(

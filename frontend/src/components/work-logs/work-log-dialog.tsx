@@ -3,8 +3,14 @@
 import { useRef, useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
-import { X, BookOpen, Pencil } from "lucide-react";
-import { addWorkLogContent, updateWorkLogContent, WorkLogData } from "@/lib/api";
+import { DatePicker } from "@/components/ui/date-time-picker";
+import { X, BookOpen, Pencil, CalendarDays } from "lucide-react";
+import { addWorkLogContent, updateWorkLogContent, updateWorkLog, WorkLogData } from "@/lib/api";
+
+function todayStr(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 interface WorkLogDialogProps {
   open: boolean;
@@ -16,6 +22,7 @@ interface WorkLogDialogProps {
     logId: number;
     index: number;
     content: string;
+    logDate: string;  // 日志的日期，编辑时用于预填和修改
   } | null;
 }
 
@@ -23,12 +30,19 @@ export function WorkLogDialog({ open, onClose, onAdded, onUpdated, editData }: W
   const contentRef = useRef<HTMLTextAreaElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [logDate, setLogDate] = useState(todayStr());
+  const [datePickerOpen, setDatePickerOpen] = useState(false);
 
   const isEditMode = !!editData;
 
   useEffect(() => {
     if (open) {
       setError("");
+      if (isEditMode && editData) {
+        setLogDate(editData.logDate);
+      } else {
+        setLogDate(todayStr());
+      }
       requestAnimationFrame(() => {
         if (contentRef.current) {
           contentRef.current.value = editData?.content ?? "";
@@ -36,7 +50,7 @@ export function WorkLogDialog({ open, onClose, onAdded, onUpdated, editData }: W
         }
       });
     }
-  }, [open, editData]);
+  }, [open, editData, isEditMode]);
 
   if (!open) return null;
 
@@ -57,10 +71,15 @@ export function WorkLogDialog({ open, onClose, onAdded, onUpdated, editData }: W
       setError("");
 
       if (isEditMode && editData) {
-        const result = await updateWorkLogContent(editData.logId, editData.index, content);
+        // 编辑模式：先更新内容，如果日期变了再更新日期
+        let result = await updateWorkLogContent(editData.logId, editData.index, content);
+        if (logDate !== editData.logDate) {
+          result = await updateWorkLog(editData.logId, { log_date: logDate });
+        }
         onUpdated?.(result);
       } else {
-        const result = await addWorkLogContent({ content });
+        // 创建模式：传递手动选择的日期
+        const result = await addWorkLogContent({ content, log_date: logDate });
         onAdded?.(result);
       }
       handleClose();
@@ -70,6 +89,12 @@ export function WorkLogDialog({ open, onClose, onAdded, onUpdated, editData }: W
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const formatDisplayDate = (dateStr: string) => {
+    if (!dateStr) return "选择日期";
+    const d = new Date(dateStr + "T00:00:00");
+    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
   };
 
   const dialog = (
@@ -105,6 +130,23 @@ export function WorkLogDialog({ open, onClose, onAdded, onUpdated, editData }: W
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
+          {/* 日期选择 */}
+          <div>
+            <label className="block text-sm font-medium text-foreground mb-1.5">
+              日志日期
+            </label>
+            <button
+              type="button"
+              onClick={() => setDatePickerOpen(true)}
+              className="flex h-10 w-full items-center gap-2 rounded-lg border border-input bg-background px-3 py-2 text-sm text-left transition-all duration-150 hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50"
+            >
+              <CalendarDays className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+              <span className={logDate ? "text-foreground" : "text-muted-foreground/50"}>
+                {logDate ? formatDisplayDate(logDate) : "选择日期"}
+              </span>
+            </button>
+          </div>
+
           <div>
             <label className="block text-sm font-medium text-foreground mb-1.5">
               工作内容 <span className="text-destructive">*</span>
@@ -132,6 +174,13 @@ export function WorkLogDialog({ open, onClose, onAdded, onUpdated, editData }: W
           </div>
         </form>
       </div>
+
+      <DatePicker
+        open={datePickerOpen}
+        onClose={() => setDatePickerOpen(false)}
+        onConfirm={(val) => setLogDate(val)}
+        defaultValue={logDate}
+      />
     </div>
   );
 

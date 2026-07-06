@@ -1,4 +1,5 @@
 """聊天 API 路由"""
+import asyncio
 import time
 import uuid
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
@@ -43,9 +44,10 @@ class SessionStore:
         self._access_times: dict[str, float] = {}
         self._max_sessions = max_sessions
         self._ttl_seconds = ttl_seconds
+        self._lock = asyncio.Lock()
 
     def _evict_expired(self):
-        """清理过期会话"""
+        """清理过期会话（调用方需持有锁）"""
         now = time.monotonic()
         expired = [
             sid for sid, ts in self._access_times.items()
@@ -56,46 +58,51 @@ class SessionStore:
             self._access_times.pop(sid, None)
 
     def _evict_oldest(self):
-        """淘汰最久未访问的会话（调用前应已确保有会话可淘汰）"""
+        """淘汰最久未访问的会话（调用前应已确保有会话可淘汰，调用方需持有锁）"""
         if not self._access_times:
             return
         oldest_sid = min(self._access_times, key=self._access_times.get)
         self._store.pop(oldest_sid, None)
         self._access_times.pop(oldest_sid, None)
 
-    def get(self, session_id: str) -> list | None:
+    async def get(self, session_id: str) -> list | None:
         """获取会话历史，不存在返回 None"""
-        self._evict_expired()
-        if session_id in self._store:
+        async with self._lock:
+            self._evict_expired()
+            if session_id in self._store:
+                self._access_times[session_id] = time.monotonic()
+                return self._store[session_id]
+            return None
+
+    async def create(self, session_id: str) -> list:
+        """创建新会话并返回引用，超出上限时自动淘汰最旧会话"""
+        async with self._lock:
+            self._evict_expired()
+            while len(self._store) >= self._max_sessions:
+                self._evict_oldest()
+            self._store[session_id] = []
             self._access_times[session_id] = time.monotonic()
             return self._store[session_id]
-        return None
 
-    def create(self, session_id: str) -> list:
-        """创建新会话并返回引用，超出上限时自动淘汰最旧会话"""
-        self._evict_expired()
-        while len(self._store) >= self._max_sessions:
-            self._evict_oldest()
-        self._store[session_id] = []
-        self._access_times[session_id] = time.monotonic()
-        return self._store[session_id]
-
-    def update(self, session_id: str, messages: list):
+    async def update(self, session_id: str, messages: list):
         """更新会话历史"""
-        self._store[session_id] = messages
-        self._access_times[session_id] = time.monotonic()
+        async with self._lock:
+            self._store[session_id] = messages
+            self._access_times[session_id] = time.monotonic()
 
-    def delete(self, session_id: str) -> bool:
+    async def delete(self, session_id: str) -> bool:
         """删除会话，返回是否存在"""
-        existed = session_id in self._store
-        self._store.pop(session_id, None)
-        self._access_times.pop(session_id, None)
-        return existed
+        async with self._lock:
+            existed = session_id in self._store
+            self._store.pop(session_id, None)
+            self._access_times.pop(session_id, None)
+            return existed
 
-    def list_ids(self) -> list[str]:
+    async def list_ids(self) -> list[str]:
         """列出所有会话 ID"""
-        self._evict_expired()
-        return list(self._store.keys())
+        async with self._lock:
+            self._evict_expired()
+            return list(self._store.keys())
 
 
 # 会话存储（最多 100 个，2 小时未访问自动过期）
@@ -112,9 +119,9 @@ async def send_message(
     session_id = request.session_id or str(uuid.uuid4())
 
     # 获取或创建会话历史
-    history = sessions.get(session_id)
+    history = await sessions.get(session_id)
     if history is None:
-        history = sessions.create(session_id)
+        history = await sessions.create(session_id)
 
     # 添加用户消息
     history.append(HumanMessage(content=request.message))
@@ -149,7 +156,7 @@ async def send_message(
             })
 
     # 更新会话历史
-    sessions.update(session_id, result["messages"])
+    await sessions.update(session_id, result["messages"])
 
     # 持久化到数据库
     async with async_session_factory() as db:
@@ -181,7 +188,7 @@ async def list_sessions(
     account: Account = Depends(get_current_account),
 ):
     """获取会话列表"""
-    return {"sessions": sessions.list_ids()}
+    return {"sessions": await sessions.list_ids()}
 
 
 @router.delete("/sessions/{session_id}")
@@ -190,7 +197,7 @@ async def delete_session(
     account: Account = Depends(get_current_account),
 ):
     """删除会话"""
-    sessions.delete(session_id)
+    await sessions.delete(session_id)
     return {"status": "ok"}
 
 
@@ -264,13 +271,13 @@ async def get_conversation(
         return {"session_id": session_id, "messages": []}
 
     # 重建内存中的会话（如果已过期），便于继续对话
-    if sessions.get(session_id) is None:
+    if await sessions.get(session_id) is None:
         history = []
         for row in rows:
             history.append(HumanMessage(content=row.message))
             history.append(AIMessage(content=row.response))
-        sessions.create(session_id)
-        sessions.update(session_id, history)
+        await sessions.create(session_id)
+        await sessions.update(session_id, history)
 
     return {
         "session_id": session_id,
@@ -351,9 +358,9 @@ async def websocket_chat(websocket: WebSocket, user_id: str, token: str = ""):
                 continue
 
             # 处理消息
-            history = sessions.get(session_id)
+            history = await sessions.get(session_id)
             if history is None:
-                history = sessions.create(session_id)
+                history = await sessions.create(session_id)
 
             history.append(HumanMessage(content=message))
 
@@ -374,7 +381,7 @@ async def websocket_chat(websocket: WebSocket, user_id: str, token: str = ""):
             response_text = response_message.content
 
             # 更新会话历史
-            sessions.update(session_id, result["messages"])
+            await sessions.update(session_id, result["messages"])
 
             # 发送响应
             await websocket.send_json({

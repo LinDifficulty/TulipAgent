@@ -65,7 +65,7 @@ export function PackageList() {
       setRefreshingId(id);
       const updated = await refreshPackage(id);
       setPackages((prev) => prev.map((p) => (p.id === id ? updated : p)));
-      emitDataChange("packages");
+      // 不触发 emitDataChange：本地状态已精准更新，全量重载会导致 loading=true 覆盖刚更新的数据
     } catch (error) {
       console.error("刷新失败:", error);
     } finally {

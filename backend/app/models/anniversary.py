@@ -1,5 +1,5 @@
 """纪念日模型"""
-from datetime import datetime, timezone
+from datetime import datetime, date, timezone
 from typing import Optional
 from sqlalchemy import String, DateTime, Date, Integer, Text, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
@@ -13,7 +13,7 @@ class Anniversary(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    date: Mapped[datetime] = mapped_column(Date, nullable=False)
+    date: Mapped[date] = mapped_column(Date, nullable=False)
 
     # 重复规则 (yearly by default, none for one-time)
     repeat_rule: Mapped[str] = mapped_column(String(20), default="yearly")

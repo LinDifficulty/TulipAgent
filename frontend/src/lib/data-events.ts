@@ -23,7 +23,7 @@ export function emitDataChange(domain: Domain) {
   const cbs = listeners.get(domain);
   if (cbs) {
     cbs.forEach((cb) => {
-      try { cb(); } catch { /* swallow */ }
+      try { cb(); } catch (e) { console.error("[data-events] Listener error:", e); }
     });
   }
 }

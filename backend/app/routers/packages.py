@@ -28,7 +28,7 @@ class PackageCreate(BaseModel):
     tracking_number: str
     item_name: str
     scope: str = "shared"  # personal/shared
-    phone_last4: Optional[str] = None  # 手机号后四位（可选）
+    phone: Optional[str] = None  # 手机号（可选，顺丰/中通等需要完整手机号）
 
 
 class PackageUpdate(BaseModel):
@@ -36,7 +36,7 @@ class PackageUpdate(BaseModel):
     tracking_number: Optional[str] = None
     item_name: Optional[str] = None
     scope: Optional[str] = None
-    phone_last4: Optional[str] = None  # 手机号后四位（可选）
+    phone: Optional[str] = None  # 手机号（可选）
 
 
 class PackageResponse(BaseModel):
@@ -44,7 +44,7 @@ class PackageResponse(BaseModel):
     id: int
     tracking_number: str
     item_name: str
-    phone_last4: Optional[str] = None
+    phone: Optional[str] = None
     carrier_code: Optional[str]
     carrier_name: Optional[str]
     status: str
@@ -65,8 +65,10 @@ class PackageDetailResponse(PackageResponse):
 
 
 @router.get("/test-config")
-async def test_config():
-    """测试快递100 API 配置 - 尝试所有端点"""
+async def test_config(
+    account: Account = Depends(get_current_account),
+):
+    """测试快递100 API 配置 - 尝试所有端点（需要认证）"""
     settings = get_settings()
     has_customer = bool(settings.KUAIDI100_CUSTOMER)
     has_key = bool(settings.KUAIDI100_KEY)
@@ -145,18 +147,18 @@ async def create_package(
     # 识别快递公司
     carrier_code, carrier_name = await detect_carrier(pkg_data.tracking_number)
 
-    # 确定手机号后四位
-    phone_last4 = pkg_data.phone_last4
-    if not phone_last4 and account.phone and len(account.phone) >= 4:
-        phone_last4 = account.phone[-4:]
+    # 确定手机号：优先使用传入值，否则从账户获取完整手机号
+    phone = pkg_data.phone
+    if not phone and account.phone:
+        phone = account.phone
 
     # 查询初始状态
-    tracking_data = await refresh_package_status(carrier_code, pkg_data.tracking_number, phone_last4)
+    tracking_data = await refresh_package_status(carrier_code, pkg_data.tracking_number, phone)
 
     package = Package(
         tracking_number=pkg_data.tracking_number,
         item_name=pkg_data.item_name,
-        phone_last4=phone_last4,
+        phone=phone,
         carrier_code=carrier_code,
         carrier_name=carrier_name,
         status=tracking_data["status"],
@@ -261,15 +263,15 @@ async def update_package(
         carrier_code, carrier_name = await detect_carrier(pkg_data.tracking_number)
         package.carrier_code = carrier_code
         package.carrier_name = carrier_name
-        tracking_data = await refresh_package_status(carrier_code, pkg_data.tracking_number, package.phone_last4)
+        tracking_data = await refresh_package_status(carrier_code, pkg_data.tracking_number, package.phone)
         package.status = tracking_data["status"]
         package.last_update = tracking_data["last_update"]
         package.tracking_info = json.dumps(tracking_data["tracking_info"], ensure_ascii=False)
 
     if pkg_data.item_name is not None:
         package.item_name = pkg_data.item_name
-    if pkg_data.phone_last4 is not None:
-        package.phone_last4 = pkg_data.phone_last4 or None
+    if pkg_data.phone is not None:
+        package.phone = pkg_data.phone or None
     if pkg_data.scope is not None:
         package.scope = pkg_data.scope
         package.group_id = account.group_id if pkg_data.scope == "shared" else None
@@ -291,13 +293,8 @@ async def refresh_package(
     if not package:
         raise HTTPException(status_code=404, detail="快递不存在")
 
-    # 权限检查：仅创建者或管理员可操作
-    is_owner = package.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    if not is_owner and not is_admin:
-        raise HTTPException(status_code=403, detail="无权操作此快递")
-
-    data = await refresh_package_status(package.carrier_code or "unknown", package.tracking_number, package.phone_last4)
+    # 刷新操作无需权限验证，同组成员均可刷新共享快递
+    data = await refresh_package_status(package.carrier_code or "unknown", package.tracking_number, package.phone)
     package.status = data["status"]
     package.last_update = data["last_update"]
     package.tracking_info = json.dumps(data["tracking_info"], ensure_ascii=False)

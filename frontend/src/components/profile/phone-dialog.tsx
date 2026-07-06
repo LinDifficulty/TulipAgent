@@ -94,7 +94,7 @@ export function PhoneDialog({
               className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 placeholder:font-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50"
             />
             <p className="text-xs text-muted-foreground mt-1.5">
-              填写后快递查询时会自动使用后四位
+              填写后快递查询时会自动使用完整手机号（顺丰/中通等需要）
             </p>
           </div>
 

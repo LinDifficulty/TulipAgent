@@ -31,6 +31,7 @@ class WorkLogUpdate(BaseModel):
     """更新工作日志请求"""
     summary: Optional[str] = None
     tags: Optional[str] = None
+    log_date: Optional[str] = None  # YYYY-MM-DD，手动指定日期
 
 
 class ContentItem(BaseModel):
@@ -338,6 +339,19 @@ async def update_work_log(
         work_log.summary = log_data.summary
     if log_data.tags is not None:
         work_log.tags = log_data.tags
+    if log_data.log_date is not None:
+        parsed_date = datetime.strptime(log_data.log_date, "%Y-%m-%d").date()
+        # 检查是否与其他日志日期冲突（同一用户同一天只能有一条）
+        existing = await db.execute(
+            select(WorkLog).where(
+                WorkLog.created_by == str(account.id),
+                WorkLog.log_date == parsed_date,
+                WorkLog.id != log_id,
+            )
+        )
+        if existing.scalar_one_or_none():
+            raise HTTPException(status_code=409, detail=f"日期 {log_data.log_date} 已有工作日志")
+        work_log.log_date = parsed_date
 
     work_log.updated_at = datetime.now(timezone.utc)
     await db.commit()

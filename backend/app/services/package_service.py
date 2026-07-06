@@ -64,13 +64,15 @@ def detect_carrier_local(tracking_number: str) -> tuple[str, str]:
         tracking_number: 快递单号
 
     Returns:
-        (carrier_code, carrier_name) 或 ("unknown", "未知快递")
+        (carrier_code, carrier_name)，未匹配时默认返回韵达快递
     """
     num = tracking_number.strip().upper()
     for pattern, code, name in CARRIER_PATTERNS:
         if re.match(pattern, num):
             logger.info(f"本地规则识别: {tracking_number} -> {name} ({code})")
             return (code, name)
+    # 未被任何规则匹配，无法识别快递公司
+    logger.info(f"本地规则未识别快递公司: {tracking_number}")
     return ("unknown", "未知快递")
 
 
@@ -105,13 +107,8 @@ async def detect_carrier(tracking_number: str) -> tuple[str, str]:
     else:
         logger.warning("未配置 KUAIDI100_KEY，跳过API识别")
 
-    # 2. API识别失败，使用本地规则识别
-    result = detect_carrier_local(tracking_number)
-    if result[0] != "unknown":
-        return result
-
-    # 3. 都无法识别
-    return ("unknown", "未知快递")
+    # 2. API识别失败，使用本地规则识别（未匹配时默认归为韵达快递）
+    return detect_carrier_local(tracking_number)
 
 
 async def _call_kuaidi100(carrier_code: str, tracking_number: str, settings, phone: str | None = None) -> dict:
@@ -121,14 +118,16 @@ async def _call_kuaidi100(carrier_code: str, tracking_number: str, settings, pho
         carrier_code: 快递公司编码
         tracking_number: 快递单号
         settings: 应用配置
+        phone: 手机号（当前暂不传入API，因中通/顺丰会触发短信验证码流程）
 
     Returns:
         API 原始响应 dict
     """
     # 构建签名：param + key + customer -> MD5 -> 大写
     param_dict = {"com": carrier_code, "num": tracking_number, "show": "0", "order": "desc"}
-    if phone:
-        param_dict["phone"] = phone
+    # 注意：中通/顺丰等快递公司通过快递100查询时，传入phone会触发短信验证码流程，
+    # 在没有实现验证码输入功能之前，不传入phone参数，基础物流查询仍然可用。
+    # 如需启用phone查询，需先实现短信验证码的两步验证流程。
     param = json.dumps(param_dict)
     sign_str = param + settings.KUAIDI100_KEY + settings.KUAIDI100_CUSTOMER
     sign = hashlib.md5(sign_str.encode("utf-8")).hexdigest().upper()

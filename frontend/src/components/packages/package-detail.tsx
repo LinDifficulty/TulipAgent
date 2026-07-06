@@ -45,8 +45,18 @@ export function PackageDetail({ packageId, onClose, onUpdate }: PackageDetailPro
     try {
       setRefreshing(true);
       const updated = await refreshPackage(packageId);
+      // 直接用 API 返回的数据更新 detail，无需触发 loading 状态重载
+      setDetail({
+        ...updated,
+        tracking_list: (() => {
+          try {
+            return updated.tracking_info ? JSON.parse(updated.tracking_info) : [];
+          } catch {
+            return [];
+          }
+        })(),
+      });
       onUpdate(updated);
-      await loadDetail();
     } catch (error) {
       console.error("刷新失败:", error);
     } finally {

@@ -19,7 +19,7 @@ export function PackageDialog({ open, onClose, onCreated }: PackageDialogProps) 
   const nameRef = useRef<HTMLInputElement>(null);
   const phoneRef = useRef<HTMLInputElement>(null);
   const [scope, setScope] = useState("shared");
-  const [phoneLast4, setPhoneLast4] = useState("");
+  const [phone, setPhone] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -27,9 +27,8 @@ export function PackageDialog({ open, onClose, onCreated }: PackageDialogProps) 
   useEffect(() => {
     if (open) {
       setError("");
-      // 从账户手机号取后四位作为默认值
-      const phone = account?.phone;
-      setPhoneLast4(phone && phone.length >= 4 ? phone.slice(-4) : "");
+      // 从账户获取完整手机号作为默认值（顺丰/中通等需要完整手机号）
+      setPhone(account?.phone || "");
     }
   }, [open, account]);
   /* eslint-enable react-hooks/set-state-in-effect */
@@ -57,7 +56,7 @@ export function PackageDialog({ open, onClose, onCreated }: PackageDialogProps) 
         tracking_number: trackingNumber,
         item_name: itemName,
         scope,
-        phone_last4: phoneLast4 || undefined,
+        phone: phone || undefined,
       });
       onCreated(created);
       onClose();
@@ -127,19 +126,19 @@ export function PackageDialog({ open, onClose, onCreated }: PackageDialogProps) 
 
           <div>
             <label className="block text-sm font-medium text-foreground mb-1.5">
-              手机号后四位
+              手机号
             </label>
             <input
               ref={phoneRef}
               type="text"
-              value={phoneLast4}
-              onChange={(e) => setPhoneLast4(e.target.value.replace(/\D/g, "").slice(0, 4))}
-              maxLength={4}
-              placeholder="部分快递公司查询需要"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value.replace(/\D/g, "").slice(0, 11))}
+              maxLength={11}
+              placeholder="顺丰/中通等需要完整手机号"
               className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm font-mono transition-all duration-150 placeholder:text-muted-foreground/50 placeholder:font-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50"
             />
             <p className="text-[11px] text-muted-foreground mt-1.5">
-              选填，部分快递公司查询物流时需要验证
+              选填，顺丰/中通快递查询需要完整手机号验证
             </p>
           </div>
 

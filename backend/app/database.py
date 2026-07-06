@@ -1,8 +1,10 @@
 """数据库配置"""
+import logging
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from .config import get_settings
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 # 创建异步引擎
@@ -47,28 +49,28 @@ async def init_db():
                     text(f"ALTER TABLE {table} ADD COLUMN group_id INTEGER REFERENCES user_groups(id)")
                 )
             except Exception:
-                pass  # 列已存在则忽略
+                logger.debug(f"Column group_id already exists on {table}, skipping")
         # 自动迁移：给 accounts 表添加 phone 列
         try:
             await conn.execute(
                 text("ALTER TABLE accounts ADD COLUMN phone VARCHAR(20)")
             )
         except Exception:
-            pass  # 列已存在则忽略
-        # 自动迁移：给 packages 表添加 phone_last4 列
+            logger.debug("Column phone already exists on accounts, skipping")
+        # 自动迁移：给 packages 表添加 phone 列（完整手机号，中通/顺丰等需要）
         try:
             await conn.execute(
-                text("ALTER TABLE packages ADD COLUMN phone_last4 VARCHAR(4)")
+                text("ALTER TABLE packages ADD COLUMN phone VARCHAR(20)")
             )
         except Exception:
-            pass  # 列已存在则忽略
+            logger.debug("Column phone already exists on packages, skipping")
         # 自动迁移：给 todos 表添加 deleted 列（软删除）
         try:
             await conn.execute(
                 text("ALTER TABLE todos ADD COLUMN deleted BOOLEAN DEFAULT 0 NOT NULL")
             )
         except Exception:
-            pass  # 列已存在则忽略
+            logger.debug("Column deleted already exists on todos, skipping")
         # 自动迁移：将 memories 表的 account_id 从 VARCHAR 改为 INTEGER（SQLite 通过重建表实现）
         try:
             # 检查列类型是否需要迁移
@@ -96,7 +98,14 @@ async def init_db():
                 await conn.execute(text("DROP TABLE memories"))
                 await conn.execute(text("ALTER TABLE memories_new RENAME TO memories"))
         except Exception:
-            pass  # 迁移失败不影响启动
+            logger.warning("Memories table migration skipped (table may not exist yet)")
+        # 自动迁移：给 meter_readings 表添加 group_id 列
+        try:
+            await conn.execute(
+                text("ALTER TABLE meter_readings ADD COLUMN group_id INTEGER REFERENCES user_groups(id)")
+            )
+        except Exception:
+            logger.debug("Column group_id already exists on meter_readings, skipping")
 
 
 async def close_db():

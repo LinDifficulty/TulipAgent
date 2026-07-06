@@ -235,9 +235,13 @@ function ScrollWheel({ items, selected, onChange, wheelRef }: ScrollWheelProps) 
       ref={(node) => {
         (containerRef as React.MutableRefObject<HTMLDivElement | null>).current = node;
         if (wheelRef) wheelRef.current = node;
+        // Bind native scrollend event (React does not support onScrollEnd)
+        if (node && !(node as any).__scrollendBound) {
+          (node as any).__scrollendBound = true;
+          node.addEventListener("scrollend", handleScrollEnd);
+        }
       }}
       onScroll={handleScroll}
-      onScrollEnd={handleScrollEnd}
       onTouchEnd={handleScrollEnd}
       className="relative overflow-y-scroll scrollbar-hide snap-y snap-mandatory"
       style={{ height: itemHeight * visibleCount, WebkitOverflowScrolling: "touch" }}

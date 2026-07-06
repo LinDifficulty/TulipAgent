@@ -232,16 +232,35 @@ async def upload_photos(
         except json.JSONDecodeError:
             existing = []
 
+    # 允许的图片类型
+    ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+
     saved_files = []
     for file in files:
         if not file.filename:
             continue
-        # 生成唯一文件名，保留原始扩展名
-        ext = Path(file.filename).suffix or ".jpg"
+        # 验证文件扩展名
+        ext = Path(file.filename).suffix.lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的文件类型: {ext}，仅支持 {', '.join(ALLOWED_EXTENSIONS)}"
+            )
+        if not ext:
+            ext = ".jpg"
+
+        # 读取并验证文件大小
+        content = await file.read()
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"文件过大（{len(content) / 1024 / 1024:.1f}MB），最大允许 10MB"
+            )
+
+        # 生成唯一文件名
         unique_name = f"{uuid.uuid4().hex}{ext}"
         file_path = photo_dir / unique_name
-
-        content = await file.read()
         file_path.write_bytes(content)
         saved_files.append(unique_name)
 
@@ -276,7 +295,11 @@ async def get_photo(
     if certificate.created_by != str(account.id):
         raise HTTPException(status_code=403, detail="无权查看照片")
 
-    file_path = _get_photo_dir(certificate_id) / filename
+    # 防止路径遍历攻击：仅使用文件名部分，拒绝包含路径分隔符的文件名
+    safe_filename = Path(filename).name
+    if safe_filename != filename:
+        raise HTTPException(status_code=400, detail="无效的文件名")
+    file_path = _get_photo_dir(certificate_id) / safe_filename
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="照片不存在")
 
