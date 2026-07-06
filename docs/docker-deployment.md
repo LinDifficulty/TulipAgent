@@ -1,0 +1,355 @@
+# TulipAgent Docker 部署指南
+
+## 目录
+
+- [前置要求](#前置要求)
+- [快速启动](#快速启动)
+- [环境变量配置](#环境变量配置)
+- [常用管理命令](#常用管理命令)
+- [数据持久化](#数据持久化)
+- [Nginx 反向代理（可选）](#nginx-反向代理可选)
+- [常见问题](#常见问题)
+
+## 前置要求
+
+| 软件 | 最低版本 | 说明 |
+|------|---------|------|
+| Docker | 20.10+ | [安装文档](https://docs.docker.com/engine/install/) |
+| Docker Compose | 2.0+（推荐）或 1.29+ | 随 Docker Desktop 自带；Linux 下可能需要单独安装 |
+
+验证安装：
+
+```bash
+docker --version
+docker compose version
+```
+
+## 快速启动
+
+### 1. 创建环境变量文件
+
+从生产环境模板复制一份，填入你的实际配置：
+
+```bash
+cp .env.production.example .env
+```
+
+编辑 `.env` 文件，至少需要配置 **LLM 提供商** 的 API Key。详见 [环境变量配置](#环境变量配置)。
+
+### 2. 一键启动
+
+```bash
+docker compose up -d
+```
+
+第一次启动会构建镜像（约 2-5 分钟），后续启动直接复用已有镜像。
+
+### 3. 验证服务
+
+```bash
+# 查看容器运行状态
+docker compose ps
+
+# 检查后端健康
+curl http://localhost:8000/health
+
+# 在浏览器中打开前端
+# http://localhost:3000
+```
+
+两个容器都显示 `Up` (healthy) 即为启动成功。
+
+## 环境变量配置
+
+`.env` 文件中的所有配置项：
+
+### LLM 配置（必填）
+
+项目支持三种 LLM 提供商，选择一种即可：
+
+**方式一：DeepSeek（推荐，国内网络友好）**
+
+```bash
+LLM_PROVIDER=deepseek
+DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-chat
+```
+
+**方式二：OpenAI（或兼容 API）**
+
+```bash
+LLM_PROVIDER=openai
+OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+OPENAI_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=gpt-4o-mini
+```
+
+**方式三：Ollama（本地模型，无需联网）**
+
+```bash
+LLM_PROVIDER=ollama
+OLLAMA_BASE_URL=http://host.docker.internal:11434
+OLLAMA_MODEL=qwen2.5:7b
+```
+
+> **Ollama 注意**：容器内无法直接访问宿主机的 `localhost`，需要使用 `host.docker.internal`（Windows/Mac）或在 Linux 下使用宿主机实际 IP。
+
+### LLM 通用配置
+
+```bash
+LLM_TEMPERATURE=0.7       # 生成温度 0-2，越高越随机
+LLM_MAX_TOKENS=2000       # 单次回复最大 token 数
+```
+
+### 数据库与存储
+
+默认路径已经指向 `/app/data/` 下的子目录（容器内），通过 volume 映射到宿主机 `./data/`：
+
+```bash
+DATABASE_URL=sqlite+aiosqlite:///./data/sqlite/tulipagent.db
+CHROMA_PERSIST_DIR=./data/chroma
+FILES_DIR=./data/files
+```
+
+一般不需要修改。
+
+### 其他可选配置
+
+```bash
+DEBUG=false                        # 生产环境务必设为 false
+CORS_ORIGINS=http://example.com    # 仅在直接暴露后端端口时需要
+NEXT_PUBLIC_API_URL=              # 留空：前端用相对路径 /api/；填写完整地址：直接请求后端
+```
+
+### 快递100 物流查询（可选）
+
+```bash
+KUAIDI100_CUSTOMER=your_customer_id
+KUAIDI100_KEY=your_api_key
+```
+
+> 不配置则快递追踪功能不可用，不影响其他功能。
+
+## 常用管理命令
+
+### 启动 / 停止 / 重启
+
+```bash
+# 启动（后台运行）
+docker compose up -d
+
+# 查看日志
+docker compose logs -f              # 跟踪所有服务
+docker compose logs -f backend      # 只看后端
+docker compose logs -f frontend     # 只看前端
+
+# 停止
+docker compose stop
+
+# 重启
+docker compose restart
+
+# 停止并删除容器（数据卷不受影响）
+docker compose down
+```
+
+### 重新构建
+
+修改代码后需要重新构建镜像：
+
+```bash
+# 拉取最新代码后重新构建并启动
+docker compose up -d --build
+
+# 仅重建后端
+docker compose up -d --build backend
+
+# 仅重建前端
+docker compose up -d --build frontend
+
+# 清理旧镜像（释放磁盘空间）
+docker image prune -f
+```
+
+### 容器状态检查
+
+```bash
+# 查看运行状态（绿色 healthy 表示正常）
+docker compose ps
+
+# 查看资源占用
+docker stats tulipagent-backend tulipagent-frontend
+
+# 进入后端容器执行命令
+docker exec -it tulipagent-backend bash
+
+# 进入前端容器
+docker exec -it tulipagent-frontend sh
+```
+
+## 架构说明
+
+```
+                    ┌──────────────────────────────┐
+                    │     Docker Bridge Network     │
+                    │     tulipagent-network        │
+                    │                               │
+   Port 8000 ──────┤  ┌─────────────────────────┐  │
+                    │  │   tulipagent-backend    │  │
+                    │  │   FastAPI + Uvicorn     │  │
+                    │  │   Port: 8000            │  │
+                    │  │   /health → 健康检查    │  │
+                    │  └───────────┬─────────────┘  │
+                    │              │                 │
+   Port 3000 ──────┤  ┌───────────▼─────────────┐  │
+                    │  │   tulipagent-frontend   │  │
+                    │  │   Next.js standalone    │  │
+                    │  │   Port: 3000            │  │
+                    │  │   /api/* → 透传后端     │  │
+                    │  └─────────────────────────┘  │
+                    └──────────────────────────────┘
+
+   Host 文件系统：
+   ./data/  ───────> /app/data/  （SQLite + ChromaDB + 上传文件）
+```
+
+- **前端**通过相对路径 `/api/*` 请求后端，浏览器同源，不触发 CORS
+- **后端**提供 `/health` 端点，Compose 以此判断 `service_healthy`
+- **数据**通过 bind mount 映射到宿主机 `./data/` 目录，删除容器不会丢失数据
+
+## 数据持久化
+
+### 数据目录结构
+
+```
+data/
+├── sqlite/
+│   └── tulipagent.db      # SQLite 主数据库（用户、事件、待办等）
+├── chroma/                 # ChromaDB 向量存储（AI 对话记忆）
+└── files/                  # 用户上传文件（证书、证件等）
+```
+
+### 备份数据
+
+```bash
+# 备份整个 data 目录
+tar -czf tulipagent-data-$(date +%Y%m%d).tar.gz data/
+
+# 备份到远程服务器
+scp tulipagent-data-*.tar.gz user@remote:/backup/
+```
+
+### 恢复数据
+
+```bash
+# 停止服务
+docker compose down
+
+# 恢复数据目录
+tar -xzf tulipagent-data-20260701.tar.gz
+
+# 重新启动
+docker compose up -d
+```
+
+> 建议设置定时任务（crontab）每天备份一次 `data/` 目录。
+
+## Nginx 反向代理（可选）
+
+如果需要在同一台服务器上运行多个服务，或需要配置 HTTPS，推荐在 Docker 前加一层 Nginx。
+
+### docker-compose 调整
+
+首先修改 `docker-compose.yml`，去掉前端的端口暴露（不再直接对公网开放）：
+
+```yaml
+frontend:
+  # ...
+  # ports:
+  #   - "3000:3000"          # 注释掉，改为仅内网访问
+  expose:
+    - "3000"                 # 仅供同网络的服务访问
+```
+
+### Nginx 配置示例
+
+```nginx
+server {
+    listen 80;
+    server_name your-domain.com;
+
+    # 上传文件大小限制
+    client_max_body_size 50m;
+
+    # 前端静态资源
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # API 请求透传（前端用相对路径 /api/，Nginx 直接转发）
+    location /api/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # WebSocket 支持（AI 对话流式响应）
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 120s;
+    }
+
+    # 健康检查
+    location /health {
+        proxy_pass http://127.0.0.1:8000;
+    }
+}
+```
+
+> 配置 HTTPS 可使用 `certbot` + Let's Encrypt 免费证书，此处不再展开。
+
+## 常见问题
+
+### Q: 启动后访问前端页面空白
+
+**A:** 检查 `.env` 中 `NEXT_PUBLIC_API_URL` 是否设置为空。在 Docker + Nginx 部署下，应保持为空，前端用相对路径 `/api/` 向后端发请求。
+
+### Q: 后端日志显示 LLM API 超时/连不上
+
+**A:** 检查 API Key 是否正确、网络是否能访问对应的 API 地址。使用 Ollama 时注意容器内需用 `host.docker.internal` 而非 `localhost`。
+
+### Q: 如何更新到最新版本？
+
+```bash
+git pull                          # 拉取最新代码
+docker compose up -d --build      # 重新构建并启动
+```
+
+### Q: 端口被占用
+
+**A:** 修改 `docker-compose.yml` 中的端口映射，如 `"8001:8000"` 将容器 8000 端口映射到宿主机 8001。
+
+### Q: 镜像构建失败
+
+**A:** Dockerfile 中配置了阿里云和 npmmirror 镜像源，如果你的网络无法访问这些源，请修改：
+
+- `Dockerfile.backend`：删除或替换 `sed` 和 `pip config set` 行
+- `Dockerfile.frontend`：删除 `npm config set registry` 行
+
+### Q: 如何查看 AI 对话调试信息？
+
+**A:** 临时将 `.env` 中 `DEBUG=true`，然后重启：
+
+```bash
+docker compose restart backend
+docker compose logs -f backend
+```
+
+> 排查完成后请改回 `DEBUG=false`。

@@ -257,10 +257,10 @@ export function MonthlyChart({
             </div>
 
             {/* ECharts stacked bar */}
-            <div className="h-[280px] w-full">
+            <div className="w-full" style={{ height: 280, minHeight: 280 }}>
               <ReactECharts
                 option={option}
-                style={{ height: "100%", width: "100%" }}
+                style={{ height: 280, width: "100%" }}
                 notMerge
                 lazyUpdate
                 opts={{ renderer: "svg" }}

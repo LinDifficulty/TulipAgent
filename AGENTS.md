@@ -134,7 +134,7 @@ Next.js app with responsive layout (desktop sidebar + mobile bottom nav).
 
 **Components**: `chat-container`, `chat-input`, `chat-message`, `event-list`, `event-dialog`, `todo-list`, `todo-dialog`, `package-list`, `package-detail`, `package-dialog`, `package-edit-dialog`, `package-status`, `work-hub`, `anniversary-list`, `anniversary-dialog`.
 
-**Middleware** (`middleware.ts`): Basic route matching, client-side auth via AuthContext.
+**Proxy** (`proxy.ts`): Basic route matching, client-side auth via AuthContext. (Renamed from `middleware.ts` in Next.js 16.)
 
 ## Key Patterns
 

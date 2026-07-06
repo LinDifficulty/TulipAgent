@@ -275,10 +275,10 @@ export function TaskChart({ tasks, loading }: TaskChartProps) {
             </div>
           </div>
         ) : (
-          <div style={{ height: chartHeight, width: "100%" }}>
+          <div style={{ height: chartHeight, minHeight: 280, width: "100%" }}>
             <ReactECharts
               option={option}
-              style={{ height: "100%", width: "100%" }}
+              style={{ height: chartHeight, width: "100%" }}
               notMerge
               lazyUpdate
               opts={{ renderer: "svg" }}
