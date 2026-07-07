@@ -1,5 +1,5 @@
 # ---- 构建阶段 ----
-FROM node:20-slim AS builder
+FROM node:20-alpine AS builder
 
 # 使用 npmmirror 镜像源（服务器无法连接外网）
 RUN npm config set registry https://registry.npmmirror.com
@@ -11,14 +11,22 @@ WORKDIR /app
 ARG NEXT_PUBLIC_API_URL
 ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 
+# 先复制依赖文件，利用 Docker layer cache
 COPY package.json package-lock.json ./
-RUN npm ci
+
+# npm 缓存挂载：重复构建时无需重新下载依赖包
+# --prefer-offline：优先使用缓存，加速安装
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --prefer-offline
 
 COPY . .
-RUN npm run build
+
+# Next.js 构建缓存挂载：启用增量编译，大幅加速重复构建
+RUN --mount=type=cache,target=/app/.next/cache \
+    npm run build
 
 # ---- 运行阶段 ----
-FROM node:20-slim AS runner
+FROM node:20-alpine AS runner
 
 WORKDIR /app
 
