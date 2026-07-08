@@ -563,6 +563,24 @@ export interface MonthlyUsageItem {
   hot_water_usage: number;
   hot_water_cost: number;
   total_cost: number;
+  days_covered: number;
+  days_in_month: number;
+  is_estimated: boolean;
+}
+
+export interface MonthlyStatistics {
+  total_months: number;
+  avg_electricity_usage: number;
+  avg_electricity_cost: number;
+  avg_cold_water_usage: number;
+  avg_cold_water_cost: number;
+  avg_hot_water_usage: number;
+  avg_hot_water_cost: number;
+  avg_total_cost: number;
+  yearly_electricity_usage: number;
+  yearly_cold_water_usage: number;
+  yearly_hot_water_usage: number;
+  yearly_total_cost: number;
 }
 
 export interface MonthlyRentalSummary {
@@ -572,6 +590,8 @@ export interface MonthlyRentalSummary {
     cold_water_price: number;
     hot_water_price: number;
   };
+  statistics: MonthlyStatistics;
+  estimated_month?: string;
 }
 
 export async function createMeterReading(data: {

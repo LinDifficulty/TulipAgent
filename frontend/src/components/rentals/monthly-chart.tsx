@@ -5,12 +5,13 @@ import ReactECharts from "echarts-for-react";
 import type { EChartsOption } from "echarts";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { MonthlyUsageItem } from "@/lib/api";
+import { MonthlyUsageItem, MonthlyStatistics } from "@/lib/api";
 import { ChevronLeft, ChevronRight, BarChart3, TrendingUp } from "lucide-react";
 
 interface MonthlyChartProps {
   data: MonthlyUsageItem[];
   config: { electricity_price: number; cold_water_price: number; hot_water_price: number };
+  statistics: MonthlyStatistics;
   loading: boolean;
   year: number;
   chartType: "usage" | "cost";
@@ -89,7 +90,10 @@ function getEChartsOption(
       extraCssText: "box-shadow: 0 4px 16px rgba(0,0,0,0.12); border-radius: 8px; padding: 10px 14px;",
       formatter: (params: any) => {
         if (!params || !Array.isArray(params) || params.length === 0) return "";
-        let html = `<div style="font-weight:600;margin-bottom:8px">${params[0].axisValue}</div>`;
+        const dataIndex = params[0].dataIndex;
+        const item = data[dataIndex];
+        const isEst = item?.is_estimated;
+        let html = `<div style="font-weight:600;margin-bottom:8px">${params[0].axisValue}${isEst ? ' 📊' : ''}</div>`;
         let total = 0;
         for (const p of params) {
           const unit = isCost
@@ -107,6 +111,9 @@ function getEChartsOption(
         html += `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #e5e7eb;font-weight:600">
           合计: ${total.toFixed(1)} ${isCost ? "元" : (chartType === "usage" ? "" : "")}
         </div>`;
+        if (isEst) {
+          html += `<div style="margin-top:4px;font-size:11px;color:#f59e0b">⚠ 基于日均速率估算（${item.days_covered}/${item.days_in_month}天有数据）</div>`;
+        }
         return html;
       },
     },
@@ -158,6 +165,7 @@ function getEChartsOption(
 export function MonthlyChart({
   data,
   config,
+  statistics,
   loading,
   year,
   chartType,
@@ -166,15 +174,7 @@ export function MonthlyChart({
 }: MonthlyChartProps) {
   const option = useMemo(() => getEChartsOption(data, chartType), [data, chartType]);
 
-  const totalUsage = data.reduce(
-    (acc, item) => ({
-      electricity: acc.electricity + item.electricity_usage,
-      coldWater: acc.coldWater + item.cold_water_usage,
-      hotWater: acc.hotWater + item.hot_water_usage,
-      cost: acc.cost + item.total_cost,
-    }),
-    { electricity: 0, coldWater: 0, hotWater: 0, cost: 0 }
-  );
+  const s = statistics;
 
   return (
     <Card className="card-hover overflow-hidden">
@@ -222,56 +222,68 @@ export function MonthlyChart({
           </Button>
         </div>
 
-        {loading ? (
-          <div className="h-[280px] rounded-lg shimmer bg-muted/30 flex items-center justify-center">
-            <p className="text-sm text-muted-foreground">加载中...</p>
-          </div>
-        ) : data.length === 0 ? (
-          <div className="h-[280px] flex items-center justify-center">
-            <div className="text-center">
-              <TrendingUp className="h-8 w-8 text-muted-foreground/25 mx-auto mb-2" />
-              <p className="text-sm text-muted-foreground">暂无{year}年数据</p>
-              <p className="text-xs text-muted-foreground/60 mt-1">添加抄表记录后即可查看图表</p>
+        {/* Summary cards — using backend statistics (shown when data exists) */}
+        {!loading && data.length > 0 && (
+          <div className="grid grid-cols-4 gap-3 mb-4">
+            <div className="bg-amber-50 dark:bg-amber-950/20 rounded-lg p-3 text-center">
+              <p className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">年用电</p>
+              <p className="text-sm font-bold text-foreground mt-0.5">{s.yearly_electricity_usage.toFixed(0)}度</p>
+            </div>
+            <div className="bg-blue-50 dark:bg-blue-950/20 rounded-lg p-3 text-center">
+              <p className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">年凉水</p>
+              <p className="text-sm font-bold text-foreground mt-0.5">{s.yearly_cold_water_usage.toFixed(0)}吨</p>
+            </div>
+            <div className="bg-red-50 dark:bg-red-950/20 rounded-lg p-3 text-center">
+              <p className="text-[10px] text-red-600 dark:text-red-400 font-medium">年热水</p>
+              <p className="text-sm font-bold text-foreground mt-0.5">{s.yearly_hot_water_usage.toFixed(0)}吨</p>
+            </div>
+            <div className="bg-green-50 dark:bg-green-950/20 rounded-lg p-3 text-center">
+              <p className="text-[10px] text-green-600 dark:text-green-400 font-medium">年总费用</p>
+              <p className="text-sm font-bold text-foreground mt-0.5">¥{s.yearly_total_cost.toFixed(0)}</p>
             </div>
           </div>
-        ) : (
-          <>
-            {/* Summary cards */}
-            <div className="grid grid-cols-4 gap-3 mb-4">
-              <div className="bg-amber-50 dark:bg-amber-950/20 rounded-lg p-3 text-center">
-                <p className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">年用电</p>
-                <p className="text-sm font-bold text-foreground mt-0.5">{totalUsage.electricity.toFixed(0)}度</p>
-              </div>
-              <div className="bg-blue-50 dark:bg-blue-950/20 rounded-lg p-3 text-center">
-                <p className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">年凉水</p>
-                <p className="text-sm font-bold text-foreground mt-0.5">{totalUsage.coldWater.toFixed(0)}吨</p>
-              </div>
-              <div className="bg-red-50 dark:bg-red-950/20 rounded-lg p-3 text-center">
-                <p className="text-[10px] text-red-600 dark:text-red-400 font-medium">年热水</p>
-                <p className="text-sm font-bold text-foreground mt-0.5">{totalUsage.hotWater.toFixed(0)}吨</p>
-              </div>
-              <div className="bg-green-50 dark:bg-green-950/20 rounded-lg p-3 text-center">
-                <p className="text-[10px] text-green-600 dark:text-green-400 font-medium">年总费用</p>
-                <p className="text-sm font-bold text-foreground mt-0.5">¥{totalUsage.cost.toFixed(0)}</p>
-              </div>
-            </div>
+        )}
 
-            {/* ECharts stacked bar */}
-            <div className="w-full" style={{ height: 280, minHeight: 280 }}>
-              <ReactECharts
-                option={option}
-                style={{ height: 280, width: "100%" }}
-                notMerge
-                lazyUpdate
-                opts={{ renderer: "svg" }}
-              />
+        {/* Chart container — always rendered with fixed dims to avoid ECharts init on 0-size DOM */}
+        <div className="relative w-full" style={{ height: 280, minHeight: 280 }}>
+          {/* Loading overlay */}
+          {loading && (
+            <div className="absolute inset-0 rounded-lg shimmer bg-muted/30 flex items-center justify-center z-10">
+              <p className="text-sm text-muted-foreground">加载中...</p>
             </div>
+          )}
 
-            {/* Price info */}
-            <div className="mt-3 text-center text-[10px] text-muted-foreground">
-              单价：电 {config.electricity_price}元/度 · 凉水 {config.cold_water_price}元/吨 · 热水 {config.hot_water_price}元/吨
+          {/* Empty overlay */}
+          {!loading && data.length === 0 && (
+            <div className="absolute inset-0 flex items-center justify-center z-10">
+              <div className="text-center">
+                <TrendingUp className="h-8 w-8 text-muted-foreground/25 mx-auto mb-2" />
+                <p className="text-sm text-muted-foreground">暂无{year}年数据</p>
+                <p className="text-xs text-muted-foreground/60 mt-1">添加抄表记录后即可查看图表</p>
+              </div>
             </div>
-          </>
+          )}
+
+          {/* ECharts — always mounted when not loading to keep DOM stable */}
+          {!loading && data.length > 0 && (
+            <ReactECharts
+              option={option}
+              style={{ height: 280, width: "100%" }}
+              notMerge
+              lazyUpdate
+              opts={{ renderer: "svg" }}
+            />
+          )}
+        </div>
+
+        {/* Price info */}
+        {!loading && data.length > 0 && (
+          <div className="mt-3 text-center text-[10px] text-muted-foreground">
+            单价：电 {config.electricity_price}元/度 · 凉水 {config.cold_water_price}元/吨 · 热水 {config.hot_water_price}元/吨
+            {data.some((d) => d.is_estimated) && (
+              <span className="ml-2 text-amber-500">| 📊 含估算月份</span>
+            )}
+          </div>
         )}
       </CardContent>
     </Card>

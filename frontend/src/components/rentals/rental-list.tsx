@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Plus, Trash2, Calendar, Pencil, Zap, Droplets, Thermometer, Home } from "lucide-react";
-import { getMeterReadings, deleteMeterReading, MeterReadingData, getMonthlyRentalSummary, MonthlyUsageItem } from "@/lib/api";
+import { getMeterReadings, deleteMeterReading, MeterReadingData, getMonthlyRentalSummary, MonthlyUsageItem, MonthlyStatistics } from "@/lib/api";
 import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
 import { MeterReadingDialog } from "./meter-reading-dialog";
 import { MonthlyChart } from "./monthly-chart";
@@ -21,6 +21,14 @@ export function RentalList() {
   // Monthly summary state (lifted up for MonthlyAverageCard + MonthlyChart)
   const [summaryData, setSummaryData] = useState<MonthlyUsageItem[]>([]);
   const [summaryConfig, setSummaryConfig] = useState({ electricity_price: 1.0, cold_water_price: 10.0, hot_water_price: 15.0 });
+  const [summaryStatistics, setSummaryStatistics] = useState<MonthlyStatistics>({
+    total_months: 0, avg_electricity_usage: 0, avg_electricity_cost: 0,
+    avg_cold_water_usage: 0, avg_cold_water_cost: 0,
+    avg_hot_water_usage: 0, avg_hot_water_cost: 0, avg_total_cost: 0,
+    yearly_electricity_usage: 0, yearly_cold_water_usage: 0,
+    yearly_hot_water_usage: 0, yearly_total_cost: 0,
+  });
+  const [summaryEstimatedMonth, setSummaryEstimatedMonth] = useState<string | undefined>(undefined);
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [summaryYear, setSummaryYear] = useState(new Date().getFullYear());
   const [chartType, setChartType] = useState<"usage" | "cost">("cost");
@@ -31,6 +39,8 @@ export function RentalList() {
       const result = await getMonthlyRentalSummary(year);
       setSummaryData(result.months);
       setSummaryConfig(result.config);
+      setSummaryStatistics(result.statistics);
+      setSummaryEstimatedMonth(result.estimated_month);
     } catch (error) {
       console.error("加载水电汇总失败:", error);
     } finally {
@@ -111,12 +121,13 @@ export function RentalList() {
   return (
     <div className="space-y-4">
       {/* Monthly average — top of page */}
-      <MonthlyAverageCard data={summaryData} config={summaryConfig} />
+      <MonthlyAverageCard statistics={summaryStatistics} estimatedMonth={summaryEstimatedMonth} />
 
       {/* Monthly chart */}
       <MonthlyChart
         data={summaryData}
         config={summaryConfig}
+        statistics={summaryStatistics}
         loading={summaryLoading}
         year={summaryYear}
         chartType={chartType}

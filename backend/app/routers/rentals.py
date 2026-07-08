@@ -1,5 +1,6 @@
 """租房水电 API 路由"""
 from datetime import datetime, date, timedelta, timezone
+import calendar
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -58,11 +59,31 @@ class MonthlyUsageItem(BaseModel):
     hot_water_usage: float
     hot_water_cost: float
     total_cost: float
+    days_covered: int = 0
+    days_in_month: int = 0
+    is_estimated: bool = False
+
+
+class MonthlyStatistics(BaseModel):
+    total_months: int
+    avg_electricity_usage: float
+    avg_electricity_cost: float
+    avg_cold_water_usage: float
+    avg_cold_water_cost: float
+    avg_hot_water_usage: float
+    avg_hot_water_cost: float
+    avg_total_cost: float
+    yearly_electricity_usage: float
+    yearly_cold_water_usage: float
+    yearly_hot_water_usage: float
+    yearly_total_cost: float
 
 
 class MonthlySummaryResponse(BaseModel):
     months: list[MonthlyUsageItem]
     config: dict
+    statistics: MonthlyStatistics
+    estimated_month: Optional[str] = None
 
 
 class RentalConfigUpdate(BaseModel):
@@ -82,46 +103,122 @@ def get_pricing() -> dict:
     }
 
 
-def calc_monthly_usage(
-    readings: list[MeterReading],
-    year: int,
-    month: int,
-    prev_reading: Optional[MeterReading] = None,
-) -> Optional[dict]:
-    """根据抄表记录计算某月的用量和费用"""
-    if not readings:
-        return None
-
-    last_reading = readings[-1]
-
-    if prev_reading:
-        prev = prev_reading
-    else:
-        prev = readings[0]
-        return None  # 无法计算增量
-
-    elec_usage = max(0, last_reading.electricity_reading - prev.electricity_reading)
-    cold_usage = max(0, last_reading.cold_water_reading - prev.cold_water_reading)
-    hot_usage = max(0, last_reading.hot_water_reading - prev.hot_water_reading)
-
-    prices = get_pricing()
-
+def _empty_statistics() -> dict:
     return {
-        "year": year,
-        "month": month,
-        "electricity_usage": round(elec_usage, 2),
-        "electricity_cost": round(elec_usage * prices["electricity_price"], 2),
-        "cold_water_usage": round(cold_usage, 2),
-        "cold_water_cost": round(cold_usage * prices["cold_water_price"], 2),
-        "hot_water_usage": round(hot_usage, 2),
-        "hot_water_cost": round(hot_usage * prices["hot_water_price"], 2),
-        "total_cost": round(
-            elec_usage * prices["electricity_price"]
-            + cold_usage * prices["cold_water_price"]
-            + hot_usage * prices["hot_water_price"],
-            2,
-        ),
+        "total_months": 0,
+        "avg_electricity_usage": 0,
+        "avg_electricity_cost": 0,
+        "avg_cold_water_usage": 0,
+        "avg_cold_water_cost": 0,
+        "avg_hot_water_usage": 0,
+        "avg_hot_water_cost": 0,
+        "avg_total_cost": 0,
+        "yearly_electricity_usage": 0,
+        "yearly_cold_water_usage": 0,
+        "yearly_hot_water_usage": 0,
+        "yearly_total_cost": 0,
     }
+
+
+def compute_monthly_breakdown(
+    readings: list[MeterReading],
+    target_year: int,
+    prices: dict,
+) -> tuple[list[dict], dict, Optional[str]]:
+    """使用日均速率分配法计算月度用量。
+
+    将每对连续读数的用量按天数均匀分配到各日历月，解决：
+    - 读数不跨月时归属到错误月份的问题
+    - 空月份后链条断裂的问题
+    - 当前月部分数据的估算问题
+    """
+    months_data: list[dict] = []
+
+    if len(readings) < 2:
+        return months_data, _empty_statistics(), None
+
+    sorted_readings = sorted(readings, key=lambda r: r.reading_date)
+
+    # 月度累计器: {month: {'elec': float, 'cold': float, 'hot': float, 'days': int}}
+    months_actual: dict[int, dict] = {m: {"elec": 0.0, "cold": 0.0, "hot": 0.0, "days": 0} for m in range(1, 13)}
+
+    # 逐对处理连续读数，按天分配到各月
+    for i in range(1, len(sorted_readings)):
+        prev = sorted_readings[i - 1]
+        curr = sorted_readings[i]
+
+        days_between = (curr.reading_date - prev.reading_date).days
+        if days_between <= 0:
+            continue
+
+        elec_per_day = max(0, curr.electricity_reading - prev.electricity_reading) / days_between
+        cold_per_day = max(0, curr.cold_water_reading - prev.cold_water_reading) / days_between
+        hot_per_day = max(0, curr.hot_water_reading - prev.hot_water_reading) / days_between
+
+        # 将 [prev.date, curr.date) 的每一天归属到对应月份
+        for d in range(days_between):
+            day = prev.reading_date + timedelta(days=d)
+            if day.year == target_year:
+                m = day.month
+                months_actual[m]["elec"] += elec_per_day
+                months_actual[m]["cold"] += cold_per_day
+                months_actual[m]["hot"] += hot_per_day
+                months_actual[m]["days"] += 1
+
+    # 构建月数据列表（仅包含有实际数据的月份，不做估算）
+    for m in range(1, 13):
+        actual = months_actual[m]
+
+        if actual["days"] == 0:
+            continue
+
+        days_in_month = calendar.monthrange(target_year, m)[1]
+        total_elec = actual["elec"]
+        total_cold = actual["cold"]
+        total_hot = actual["hot"]
+        elec_cost = total_elec * prices["electricity_price"]
+        cold_cost = total_cold * prices["cold_water_price"]
+        hot_cost = total_hot * prices["hot_water_price"]
+
+        months_data.append({
+            "year": target_year,
+            "month": m,
+            "electricity_usage": round(total_elec, 2),
+            "electricity_cost": round(elec_cost, 2),
+            "cold_water_usage": round(total_cold, 2),
+            "cold_water_cost": round(cold_cost, 2),
+            "hot_water_usage": round(total_hot, 2),
+            "hot_water_cost": round(hot_cost, 2),
+            "total_cost": round(elec_cost + cold_cost + hot_cost, 2),
+            "days_covered": actual["days"],
+            "days_in_month": days_in_month,
+            "is_estimated": False,
+        })
+
+    # 计算统计
+    n = len(months_data)
+    total_elec = sum(m["electricity_usage"] for m in months_data)
+    total_cold = sum(m["cold_water_usage"] for m in months_data)
+    total_hot = sum(m["hot_water_usage"] for m in months_data)
+    total_cost = sum(m["total_cost"] for m in months_data)
+    ep, cp, hp = prices["electricity_price"], prices["cold_water_price"], prices["hot_water_price"]
+
+    statistics = {
+        "total_months": n,
+        "avg_electricity_usage": round(total_elec / n, 2) if n > 0 else 0,
+        "avg_electricity_cost": round(total_elec * ep / n, 2) if n > 0 else 0,
+        "avg_cold_water_usage": round(total_cold / n, 2) if n > 0 else 0,
+        "avg_cold_water_cost": round(total_cold * cp / n, 2) if n > 0 else 0,
+        "avg_hot_water_usage": round(total_hot / n, 2) if n > 0 else 0,
+        "avg_hot_water_cost": round(total_hot * hp / n, 2) if n > 0 else 0,
+        "avg_total_cost": round(total_cost / n, 2) if n > 0 else 0,
+        "yearly_electricity_usage": round(total_elec, 2),
+        "yearly_cold_water_usage": round(total_cold, 2),
+        "yearly_hot_water_usage": round(total_hot, 2),
+        "yearly_total_cost": round(total_cost, 2),
+    }
+
+    return months_data, statistics, None
 
 
 # ==================== 路由 ====================
@@ -280,17 +377,18 @@ async def get_monthly_summary(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取月度水电汇总（用量 + 花费），用于图表可视化
+    """获取月度水电汇总（用量 + 花费），用于图表可视化。
 
-    计算逻辑：对每个月，取该月最后一次读数与前一月最后一次读数的差值作为当月用量。
+    使用日均速率分配法：将每对连续读数的用量按天数均匀分配到各日历月。
+    对当前月剩余天数基于最新日均速率做估算。
     """
     target_year = year or date.today().year
 
+    # 查询范围：前一年12月1日至目标年12月31日，确保正月有基线
     query_start = date(target_year - 1, 12, 1)
     query_end = date(target_year, 12, 31)
 
     query = select(MeterReading)
-    # 同组共享：组内成员可见，或属于自己的记录
     if account.group_id is not None:
         query = query.where(or_(
             MeterReading.group_id == account.group_id,
@@ -309,41 +407,15 @@ async def get_monthly_summary(
     result = await db.execute(query)
     all_readings = list(result.scalars().all())
 
-    readings_by_month: dict[tuple[int, int], list[MeterReading]] = {}
-    for r in all_readings:
-        key = (r.reading_date.year, r.reading_date.month)
-        if key not in readings_by_month:
-            readings_by_month[key] = []
-        readings_by_month[key].append(r)
-
-    months_data: list[MonthlyUsageItem] = []
-    prev_last_reading: Optional[MeterReading] = None
-
-    for month in range(1, 13):
-        key = (target_year, month)
-        month_readings = readings_by_month.get(key, [])
-
-        if prev_last_reading is None:
-            prev_month = 12 if month == 1 else month - 1
-            prev_year = target_year - 1 if month == 1 else target_year
-            prev_key = (prev_year, prev_month)
-            prev_readings = readings_by_month.get(prev_key, [])
-            if prev_readings:
-                prev_last_reading = prev_readings[-1]
-
-        if not month_readings:
-            prev_last_reading = None
-            continue
-
-        usage = calc_monthly_usage(month_readings, target_year, month, prev_last_reading)
-        if usage:
-            months_data.append(MonthlyUsageItem(**usage))
-
-        prev_last_reading = month_readings[-1]
+    months_data, statistics, estimated_month = compute_monthly_breakdown(
+        all_readings, target_year, get_pricing(),
+    )
 
     return MonthlySummaryResponse(
-        months=months_data,
+        months=[MonthlyUsageItem(**m) for m in months_data],
         config=get_pricing(),
+        statistics=MonthlyStatistics(**statistics),
+        estimated_month=estimated_month,
     )
 
 

@@ -1182,6 +1182,7 @@ async def get_rental_summary(
     account_id = current_account_id.get()
     group_id = current_group_id.get()
     from ..config import get_settings
+    from ..routers.rentals import compute_monthly_breakdown
 
     async with async_session_factory() as session:
         settings = get_settings()
@@ -1191,7 +1192,6 @@ async def get_rental_summary(
         query_end = date(target_year, 12, 31)
 
         query = select(MeterReading)
-        # 同组共享：组内成员可见，或属于自己的记录
         if group_id is not None:
             from sqlalchemy import or_
             query = query.where(or_(
@@ -1212,63 +1212,39 @@ async def get_rental_summary(
         if not all_readings:
             return "🔌💧 暂无抄表数据，无法生成汇总"
 
-        # 按月份分组
-        readings_by_month: dict[tuple[int, int], list[MeterReading]] = {}
-        for r in all_readings:
-            key = (r.reading_date.year, r.reading_date.month)
-            if key not in readings_by_month:
-                readings_by_month[key] = []
-            readings_by_month[key].append(r)
+        prices = {
+            "electricity_price": settings.ELECTRICITY_PRICE,
+            "cold_water_price": settings.COLD_WATER_PRICE,
+            "hot_water_price": settings.HOT_WATER_PRICE,
+        }
 
-        lines = [f"🔌💧 {target_year}年 水电月度汇总：", ""]
+        months_data, statistics, estimated_month = compute_monthly_breakdown(
+            all_readings, target_year, prices,
+        )
+
+        if not months_data:
+            return f"🔌💧 {target_year}年 暂无足够数据生成月度汇总（需要至少2条抄表记录）"
+
+        lines = [f"🔌💧 {target_year}年 水电月度汇总（日均速率分配法）：", ""]
 
         total_elec_cost = 0.0
         total_cold_cost = 0.0
         total_hot_cost = 0.0
 
-        prev_last_reading = None
+        for m in months_data:
+            total_elec_cost += m["electricity_cost"]
+            total_cold_cost += m["cold_water_cost"]
+            total_hot_cost += m["hot_water_cost"]
 
-        for month in range(1, 13):
-            key = (target_year, month)
-            month_readings = readings_by_month.get(key, [])
-
-            if prev_last_reading is None:
-                prev_month = 12 if month == 1 else month - 1
-                prev_year = target_year - 1 if month == 1 else target_year
-                prev_key = (prev_year, prev_month)
-                prev_readings = readings_by_month.get(prev_key, [])
-                if prev_readings:
-                    prev_last_reading = prev_readings[-1]
-
-            if not month_readings:
-                prev_last_reading = None
-                continue
-
-            last = month_readings[-1]
-            prev = prev_last_reading if prev_last_reading else month_readings[0]
-
-            if prev_last_reading:
-                elec_usage = max(0, last.electricity_reading - prev.electricity_reading)
-                cold_usage = max(0, last.cold_water_reading - prev.cold_water_reading)
-                hot_usage = max(0, last.hot_water_reading - prev.hot_water_reading)
-
-                elec_cost = elec_usage * settings.ELECTRICITY_PRICE
-                cold_cost = cold_usage * settings.COLD_WATER_PRICE
-                hot_cost = hot_usage * settings.HOT_WATER_PRICE
-                total = elec_cost + cold_cost + hot_cost
-
-                total_elec_cost += elec_cost
-                total_cold_cost += cold_cost
-                total_hot_cost += hot_cost
-
-                lines.append(
-                    f"  {month}月: 电 {elec_usage}度({elec_cost:.1f}元) | "
-                    f"凉水 {cold_usage}吨({cold_cost:.1f}元) | "
-                    f"热水 {hot_usage}吨({hot_cost:.1f}元) | "
-                    f"合计 {total:.1f}元"
-                )
-
-            prev_last_reading = last
+            est_mark = " 📊" if m["is_estimated"] else ""
+            days_info = f" {m['days_covered']}/{m['days_in_month']}天"
+            lines.append(
+                f"  {m['month']}月{est_mark}: "
+                f"电 {m['electricity_usage']}度({m['electricity_cost']:.1f}元) | "
+                f"凉水 {m['cold_water_usage']}吨({m['cold_water_cost']:.1f}元) | "
+                f"热水 {m['hot_water_usage']}吨({m['hot_water_cost']:.1f}元) | "
+                f"合计 {m['total_cost']:.1f}元 | {days_info}"
+            )
 
         grand_total = total_elec_cost + total_cold_cost + total_hot_cost
         lines.append("")
@@ -1278,6 +1254,19 @@ async def get_rental_summary(
             f"+ 热水{total_hot_cost:.1f}元 "
             f"= {grand_total:.1f}元"
         )
+
+        lines.append("")
+        lines.append(
+            f"📊 月均（{statistics['total_months']}个月）: "
+            f"电 {statistics['avg_electricity_usage']}度 "
+            f"凉水 {statistics['avg_cold_water_usage']}吨 "
+            f"热水 {statistics['avg_hot_water_usage']}吨 "
+            f"¥{statistics['avg_total_cost']:.1f}"
+        )
+
+        if estimated_month:
+            lines.append(f"")
+            lines.append(f"⚠️ {estimated_month}")
 
         return "\n".join(lines)
 
