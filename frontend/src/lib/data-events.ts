@@ -14,7 +14,7 @@
 
 import { useEffect } from "react";
 
-type Domain = "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks" | "certificates";
+type Domain = "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks" | "shopping";
 
 const listeners = new Map<Domain, Set<() => void>>();
 

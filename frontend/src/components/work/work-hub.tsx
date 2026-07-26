@@ -1,10 +1,10 @@
 ﻿"use client";
 
-import { Calendar, ListTodo, Package, Gift, BookOpen, Home, ClipboardList, ArrowRight } from "lucide-react";
+import { Calendar, ListTodo, Package, Gift, BookOpen, Home, ClipboardList, ShoppingCart, ArrowRight } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 
 interface WorkHubProps {
-  onSelect: (view: "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks") => void;
+  onSelect: (view: "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks" | "shopping") => void;
 }
 
 const FEATURES = [
@@ -63,6 +63,14 @@ const FEATURES = [
     icon: ClipboardList,
     color: "text-blue-600 dark:text-blue-400",
     bg: "bg-blue-100 dark:bg-blue-900/40",
+  },
+  {
+    key: "shopping" as const,
+    label: "购物清单",
+    description: "网购和线下购物清单，支持共享",
+    icon: ShoppingCart,
+    color: "text-emerald-600 dark:text-emerald-400",
+    bg: "bg-emerald-100 dark:bg-emerald-900/40",
   },
 ];
 

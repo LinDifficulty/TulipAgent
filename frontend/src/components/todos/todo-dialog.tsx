@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { DatePicker } from "@/components/ui/date-time-picker";
 import { X, ListTodo, CalendarDays } from "lucide-react";
 import { createTodo, updateTodo, TodoData } from "@/lib/api";
+import { ShareSelector } from "@/components/ui/share-selector";
 
 interface TodoDialogProps {
   open: boolean;
@@ -30,6 +31,7 @@ export function TodoDialog({ open, onClose, onCreated, onUpdated, editTodo }: To
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [priority, setPriority] = useState("medium");
   const [scope, setScope] = useState("shared");
+  const [sharedWith, setSharedWith] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -41,10 +43,12 @@ export function TodoDialog({ open, onClose, onCreated, onUpdated, editTodo }: To
         setPriority(editTodo.priority || "medium");
         setDueDate(editTodo.due_date || "");
         setScope(editTodo.scope || "shared");
+        setSharedWith(editTodo.shared_with || []);
       } else {
         setPriority("medium");
         setDueDate("");
         setScope("shared");
+        setSharedWith([]);
       }
       setError("");
     }
@@ -93,6 +97,7 @@ export function TodoDialog({ open, onClose, onCreated, onUpdated, editTodo }: To
           due_date: dueDate || "",
           priority: priority as "low" | "medium" | "high",
           scope,
+          shared_with: scope === "shared" ? sharedWith : undefined,
         });
         onUpdated?.(updated);
       } else {
@@ -102,6 +107,7 @@ export function TodoDialog({ open, onClose, onCreated, onUpdated, editTodo }: To
           due_date: dueDate || "",
           priority: priority as "low" | "medium" | "high",
           scope,
+          shared_with: scope === "shared" ? sharedWith : undefined,
         };
         const created = await createTodo(todo);
         onCreated?.(created);
@@ -217,30 +223,12 @@ export function TodoDialog({ open, onClose, onCreated, onUpdated, editTodo }: To
             </div>
           </div>
 
-          <div>
-            <label className="block text-sm font-medium text-foreground mb-1.5">
-              可见范围
-            </label>
-            <div className="flex gap-2">
-              {[
-                { value: "personal", label: "个人" },
-                { value: "shared", label: "共享" },
-              ].map((s) => (
-                <button
-                  key={s.value}
-                  type="button"
-                  onClick={() => setScope(s.value)}
-                  className={`flex-1 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all duration-200 ${
-                    scope === s.value
-                      ? "bg-blue-100 text-blue-600 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800/30"
-                      : "bg-background text-muted-foreground border-border hover:border-primary/40"
-                  }`}
-                >
-                  {s.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          <ShareSelector
+            scope={scope}
+            sharedWith={sharedWith}
+            onScopeChange={setScope}
+            onSharedWithChange={setSharedWith}
+          />
 
           {error && (
             <p className="text-sm text-destructive font-medium">{error}</p>

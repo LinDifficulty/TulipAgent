@@ -67,6 +67,7 @@ class TaskResponse(BaseModel):
     end_date: Optional[date]
     priority: str
     progress: int
+    archived: bool
     created_by: str
     group_id: Optional[int]
     created_at: datetime
@@ -89,10 +90,8 @@ def parse_date(date_str: Optional[str]) -> Optional[date]:
 
 
 def check_task_access(task: Task, account: Account) -> bool:
-    """检查是否具有读取权限（同组共享 + 所有者）"""
-    is_owner = task.created_by == str(account.id)
-    is_same_group = task.group_id is not None and account.group_id == task.group_id
-    return is_owner or is_same_group
+    """检查是否具有读取权限（仅所有者）"""
+    return task.created_by == str(account.id)
 
 
 # ==================== 路由 ====================
@@ -111,7 +110,6 @@ async def create_task(
         priority=data.priority,
         progress=data.progress,
         created_by=str(account.id),
-        group_id=account.group_id,
     )
     db.add(task)
     await db.commit()
@@ -122,20 +120,16 @@ async def create_task(
 @router.get("/", response_model=list[TaskResponse])
 async def list_tasks(
     priority: Optional[str] = Query(None, description="按优先级筛选 low/medium/high"),
+    archived: bool = Query(False, description="是否查询已归档任务"),
     limit: int = Query(200, ge=1, le=500),
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取工作任务列表（同组共享）"""
-    query = select(Task)
+    """获取工作任务列表（仅自己的）"""
+    query = select(Task).where(Task.created_by == str(account.id))
 
-    if account.group_id is not None:
-        query = query.where(or_(
-            Task.group_id == account.group_id,
-            Task.created_by == str(account.id),
-        ))
-    else:
-        query = query.where(Task.created_by == str(account.id))
+    # 按归档状态过滤
+    query = query.where(Task.archived == archived)
 
     if priority:
         query = query.where(Task.priority == priority)
@@ -174,12 +168,17 @@ async def update_task(
     if task.created_by != str(account.id):
         raise HTTPException(status_code=403, detail="无权修改此工作任务")
 
+    update_data = data.model_dump(exclude_unset=True)
+
     if data.content is not None:
         task.content = data.content
     if data.start_date is not None:
         task.start_date = parse_date(data.start_date)
+    # end_date: distinguish "not sent" from "explicitly set to null (cleared)"
     if data.end_date is not None:
         task.end_date = parse_date(data.end_date)
+    elif "end_date" in update_data:
+        task.end_date = None  # explicitly cleared
     if data.priority is not None:
         task.priority = data.priority
     if data.progress is not None:
@@ -207,3 +206,49 @@ async def delete_task(
     await db.delete(task)
     await db.commit()
     return {"status": "ok", "message": "已删除工作任务"}
+
+
+@router.post("/{task_id}/archive", response_model=TaskResponse)
+async def archive_task(
+    task_id: int,
+    account: Account = Depends(get_current_account),
+    db: AsyncSession = Depends(get_db),
+):
+    """归档已完成的工作任务"""
+    task = await db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="工作任务不存在")
+
+    is_owner = task.created_by == str(account.id)
+    is_admin = account.role == "admin"
+    if not is_owner and not is_admin:
+        raise HTTPException(status_code=403, detail="无权操作此工作任务")
+
+    task.archived = True
+    task.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(task)
+    return task
+
+
+@router.post("/{task_id}/restore", response_model=TaskResponse)
+async def restore_task(
+    task_id: int,
+    account: Account = Depends(get_current_account),
+    db: AsyncSession = Depends(get_db),
+):
+    """恢复已归档的工作任务"""
+    task = await db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="工作任务不存在")
+
+    is_owner = task.created_by == str(account.id)
+    is_admin = account.role == "admin"
+    if not is_owner and not is_admin:
+        raise HTTPException(status_code=403, detail="无权操作此工作任务")
+
+    task.archived = False
+    task.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(task)
+    return task

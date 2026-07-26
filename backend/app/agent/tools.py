@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import async_session_factory
 from ..models import Event, Todo, Package, Anniversary, WorkLog, Memory
 from ..models.rental import MeterReading
+from ..models.task import Task
+from ..models.shopping import ShoppingItem
 from ..models.account import Account
 from ..services.package_service import detect_carrier, refresh_package_status
 from .context import current_account_id, current_group_id, current_is_admin
@@ -767,6 +769,56 @@ async def delete_anniversary(anniversary_id: int) -> str:
         return f"✅ 已删除纪念日「{anniversary.title}」"
 
 
+@tool
+async def update_anniversary(
+    anniversary_id: int,
+    title: Optional[str] = None,
+    date: Optional[str] = None,
+    description: Optional[str] = None,
+    repeat_rule: Optional[str] = None,
+    scope: Optional[str] = None,
+) -> str:
+    """编辑纪念日。
+
+    Args:
+        anniversary_id: 纪念日ID
+        title: 新名称（可选）
+        date: 新日期，格式：YYYY-MM-DD（可选）
+        description: 新描述（可选）
+        repeat_rule: 新重复规则（yearly/none，可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 组内共享，可选）
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        anniversary = await session.get(Anniversary, anniversary_id)
+        if not anniversary:
+            return f"❌ 未找到纪念日 ID: {anniversary_id}"
+
+        # 权限检查：仅创建者或管理员可编辑
+        is_owner = account_id and anniversary.created_by == account_id
+        is_admin = current_is_admin.get()
+        if not is_owner and not is_admin:
+            return "❌ 无权编辑此纪念日"
+
+        if title is not None:
+            anniversary.title = title
+        if date is not None:
+            anniversary.date = datetime.strptime(date, "%Y-%m-%d").date()
+        if description is not None:
+            anniversary.description = description
+        if repeat_rule is not None:
+            anniversary.repeat_rule = repeat_rule
+        if scope is not None:
+            anniversary.scope = scope
+            anniversary.group_id = group_id if scope == "shared" else None
+
+        anniversary.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        return f"✅ 已更新纪念日「{anniversary.title}」"
+
+
 # ==================== 工作日志工具 ====================
 
 @tool
@@ -1339,6 +1391,404 @@ async def delete_meter_reading(reading_id: int) -> str:
         return f"✅ 已删除 {date_str} 的抄表记录"
 
 
+# ==================== 工作任务工具 ====================
+
+@tool
+async def create_task(
+    content: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    priority: str = "medium",
+    progress: int = 0,
+) -> str:
+    """创建工作任务，用于跟踪工作项的起止时间和进度。
+
+    Args:
+        content: 任务内容描述
+        start_date: 开始日期，格式：YYYY-MM-DD（可选，默认今天）
+        end_date: 结束日期，格式：YYYY-MM-DD（可选）
+        priority: 优先级（low/medium/high，默认medium）
+        progress: 初始进度 0-100（默认0）
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        task = Task(
+            content=content,
+            start_date=datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else _today_shanghai(),
+            end_date=datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else None,
+            priority=priority,
+            progress=progress,
+            created_by=account_id or "system",
+            group_id=group_id,
+        )
+        session.add(task)
+        await session.commit()
+        return f"✅ 已创建工作任务「{content}」，优先级：{priority}，进度：{progress}%"
+
+
+@tool
+async def list_tasks(
+    priority: Optional[str] = None,
+    archived: bool = False,
+) -> str:
+    """查询工作任务列表。
+
+    Args:
+        priority: 按优先级筛选（low/medium/high，可选）
+        archived: 是否显示已归档任务，默认False（仅显示进行中）
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        query = select(Task).where(Task.created_by == (account_id or "system"))
+
+        query = query.where(Task.archived == archived)
+
+        if priority:
+            query = query.where(Task.priority == priority)
+
+        priority_order = case(
+            (Task.priority == "high", 1),
+            (Task.priority == "medium", 2),
+            (Task.priority == "low", 3),
+            else_=4,
+        )
+        query = query.order_by(priority_order, Task.start_date.desc())
+        result = await session.execute(query)
+        tasks = result.scalars().all()
+
+        if not tasks:
+            return "📋 暂无工作任务" if not archived else "📦 暂无已归档任务"
+
+        label = "📋 工作任务" if not archived else "📦 已归档任务"
+        lines = [f"{label}："]
+        for t in tasks:
+            p_emoji = {"high": "🔴", "medium": "🟡", "low": "🟢"}.get(t.priority, "⚪")
+            start = t.start_date.strftime("%m-%d") if t.start_date else "?"
+            end = f"~{t.end_date.strftime('%m-%d')}" if t.end_date else ""
+            prog_bar = "█" * (t.progress // 10) + "░" * (10 - t.progress // 10)
+            lines.append(f"  {p_emoji} [{t.id}] {t.content} | {start}{end} | {prog_bar} {t.progress}%")
+        return "\n".join(lines)
+
+
+@tool
+async def update_task(
+    task_id: int,
+    content: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    priority: Optional[str] = None,
+    progress: Optional[int] = None,
+) -> str:
+    """编辑工作任务。
+
+    Args:
+        task_id: 任务ID
+        content: 新内容（可选）
+        start_date: 新开始日期，格式：YYYY-MM-DD（可选）
+        end_date: 新结束日期，格式：YYYY-MM-DD（可选，传空字符串可清除）
+        priority: 新优先级（low/medium/high，可选）
+        progress: 新进度 0-100（可选）
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        task = await session.get(Task, task_id)
+        if not task:
+            return f"❌ 未找到工作任务 ID: {task_id}"
+
+        # 权限检查：仅创建者可编辑
+        if account_id and task.created_by != account_id:
+            return "❌ 无权编辑此工作任务"
+
+        if content is not None:
+            task.content = content
+        if start_date is not None:
+            task.start_date = datetime.strptime(start_date, "%Y-%m-%d").date()
+        if end_date and end_date.strip():
+            task.end_date = datetime.strptime(end_date.strip(), "%Y-%m-%d").date()
+        elif end_date is not None:
+            task.end_date = None
+        if priority is not None:
+            task.priority = priority
+        if progress is not None:
+            task.progress = max(0, min(100, progress))
+
+        task.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        return f"✅ 已更新工作任务「{task.content[:30]}」"
+
+
+@tool
+async def delete_task(task_id: int) -> str:
+    """删除工作任务。
+
+    Args:
+        task_id: 任务ID
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        task = await session.get(Task, task_id)
+        if not task:
+            return f"❌ 未找到工作任务 ID: {task_id}"
+
+        if account_id and task.created_by != account_id:
+            return "❌ 无权删除此工作任务"
+
+        content = task.content
+        await session.delete(task)
+        await session.commit()
+        return f"✅ 已删除工作任务「{content[:30]}」"
+
+
+@tool
+async def archive_task(task_id: int) -> str:
+    """归档已完成的工作任务。
+
+    Args:
+        task_id: 任务ID
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        task = await session.get(Task, task_id)
+        if not task:
+            return f"❌ 未找到工作任务 ID: {task_id}"
+
+        is_owner = account_id and task.created_by == account_id
+        is_admin = current_is_admin.get()
+        if not is_owner and not is_admin:
+            return "❌ 无权操作此工作任务"
+
+        task.archived = True
+        task.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        return f"📦 已归档工作任务「{task.content[:30]}」"
+
+
+@tool
+async def restore_task(task_id: int) -> str:
+    """恢复已归档的工作任务。
+
+    Args:
+        task_id: 任务ID
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        task = await session.get(Task, task_id)
+        if not task:
+            return f"❌ 未找到工作任务 ID: {task_id}"
+
+        is_owner = account_id and task.created_by == account_id
+        is_admin = current_is_admin.get()
+        if not is_owner and not is_admin:
+            return "❌ 无权操作此工作任务"
+
+        task.archived = False
+        task.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        return f"🔄 已恢复工作任务「{task.content[:30]}」"
+
+
+# ==================== 购物清单工具 ====================
+
+@tool
+async def add_shopping_item(
+    name: str,
+    category: str = "offline",
+    quantity: Optional[str] = None,
+    notes: Optional[str] = None,
+    scope: str = "shared",
+) -> str:
+    """添加购物清单项。当用户说"要买XX"、"加个购物清单"、"记个购物"时调用。
+
+    Args:
+        name: 物品名称
+        category: 分类（online: 网购, offline: 线下，默认offline）
+        quantity: 数量/规格（可选，如"2个"、"500g"）
+        notes: 备注（可选）
+        scope: 可见范围（personal: 仅自己可见, shared: 组内共享，默认shared）
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        item = ShoppingItem(
+            name=name,
+            quantity=quantity,
+            notes=notes,
+            category=category,
+            scope=scope,
+            created_by=account_id or "system",
+            group_id=group_id if scope == "shared" else None,
+        )
+        session.add(item)
+        await session.commit()
+
+        cat_emoji = "🛒" if category == "online" else "🏪"
+        return f"{cat_emoji} 已添加购物清单「{name}」{'(' + quantity + ')' if quantity else ''}"
+
+
+@tool
+async def list_shopping_items(
+    category: Optional[str] = None,
+    purchased: bool = False,
+) -> str:
+    """查询购物清单。默认显示未购买的项目。
+
+    Args:
+        category: 按分类筛选（online: 网购, offline: 线下，可选）
+        purchased: 是否显示已购买的项目，默认False
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        query = select(ShoppingItem)
+
+        # 按用户组过滤
+        if group_id is not None:
+            query = query.where(or_(
+                ShoppingItem.group_id == group_id,
+                ShoppingItem.created_by == account_id,
+            ))
+        elif account_id:
+            query = query.where(ShoppingItem.created_by == account_id)
+
+        if category:
+            query = query.where(ShoppingItem.category == category)
+
+        query = query.where(ShoppingItem.purchased == purchased)
+        query = query.order_by(ShoppingItem.created_at.desc())
+        result = await session.execute(query)
+        items = result.scalars().all()
+
+        if not items:
+            return "🛍️ 购物清单为空" if not purchased else "✅ 暂无已购买项目"
+
+        label = "🛍️ 购物清单" if not purchased else "✅ 已购买"
+        lines = [f"{label}："]
+        for item in items:
+            cat = "🛒" if item.category == "online" else "🏪"
+            qty = f" ({item.quantity})" if item.quantity else ""
+            note = f" — {item.notes}" if item.notes else ""
+            lines.append(f"  {cat} [{item.id}] {item.name}{qty}{note}")
+        return "\n".join(lines)
+
+
+@tool
+async def update_shopping_item(
+    item_id: int,
+    name: Optional[str] = None,
+    quantity: Optional[str] = None,
+    notes: Optional[str] = None,
+    category: Optional[str] = None,
+    scope: Optional[str] = None,
+) -> str:
+    """编辑购物清单项。
+
+    Args:
+        item_id: 清单项ID
+        name: 新名称（可选）
+        quantity: 新数量/规格（可选）
+        notes: 新备注（可选）
+        category: 新分类（online: 网购, offline: 线下，可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 组内共享，可选）
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        item = await session.get(ShoppingItem, item_id)
+        if not item:
+            return f"❌ 未找到购物清单项 ID: {item_id}"
+
+        is_owner = account_id and item.created_by == account_id
+        is_admin = current_is_admin.get()
+        if not is_owner and not is_admin:
+            return "❌ 无权修改此购物清单项"
+
+        if name is not None:
+            item.name = name
+        if quantity is not None:
+            item.quantity = quantity
+        if notes is not None:
+            item.notes = notes
+        if category is not None:
+            item.category = category
+        if scope is not None:
+            item.scope = scope
+            item.group_id = group_id if scope == "shared" else None
+
+        item.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        return f"✅ 已更新购物清单「{item.name}」"
+
+
+@tool
+async def toggle_shopping_purchased(item_id: int) -> str:
+    """切换购物清单项的购买状态（买/没买）。当用户说"买了XX"或"XX买好了"时调用。
+
+    Args:
+        item_id: 清单项ID
+    """
+    account_id = current_account_id.get()
+    group_id = current_group_id.get()
+
+    async with async_session_factory() as session:
+        item = await session.get(ShoppingItem, item_id)
+        if not item:
+            return f"❌ 未找到购物清单项 ID: {item_id}"
+
+        # 同组成员可标记购买
+        is_owner = account_id and item.created_by == account_id
+        is_same_group = (
+            item.scope == "shared"
+            and item.group_id is not None
+            and group_id is not None
+            and item.group_id == group_id
+        )
+        is_admin = current_is_admin.get()
+        if not is_owner and not is_same_group and not is_admin:
+            return "❌ 无权操作此购物清单项"
+
+        item.purchased = not item.purchased
+        item.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+
+        status = "已购买 ✅" if item.purchased else "未购买 🔙"
+        return f"🛍️「{item.name}」→ {status}"
+
+
+@tool
+async def delete_shopping_item(item_id: int) -> str:
+    """删除购物清单项。
+
+    Args:
+        item_id: 清单项ID
+    """
+    account_id = current_account_id.get()
+
+    async with async_session_factory() as session:
+        item = await session.get(ShoppingItem, item_id)
+        if not item:
+            return f"❌ 未找到购物清单项 ID: {item_id}"
+
+        is_owner = account_id and item.created_by == account_id
+        is_admin = current_is_admin.get()
+        if not is_owner and not is_admin:
+            return "❌ 无权删除此购物清单项"
+
+        name = item.name
+        await session.delete(item)
+        await session.commit()
+        return f"🗑️ 已删除购物清单「{name}」"
+
+
 # ==================== 查询工具 ====================
 
 @tool
@@ -1391,17 +1841,31 @@ def get_all_tools():
         # 纪念日工具
         add_anniversary,
         list_anniversaries,
+        update_anniversary,
         delete_anniversary,
         # 工作日志工具
         add_work_log,
         list_work_logs,
         summarize_work_logs,
+        # 工作任务工具
+        create_task,
+        list_tasks,
+        update_task,
+        delete_task,
+        archive_task,
+        restore_task,
         # 租房水电工具
         add_meter_reading,
         list_meter_readings,
         get_rental_summary,
         update_meter_reading,
         delete_meter_reading,
+        # 购物清单工具
+        add_shopping_item,
+        list_shopping_items,
+        update_shopping_item,
+        toggle_shopping_purchased,
+        delete_shopping_item,
         # 记忆工具
         save_memory,
         recall_memory,

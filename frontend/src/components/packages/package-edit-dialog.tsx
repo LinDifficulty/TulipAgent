@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Pencil, X } from "lucide-react";
 import { updatePackage, PackageData } from "@/lib/api";
+import { ShareSelector } from "@/components/ui/share-selector";
 import { useAuth } from "@/contexts/auth-context";
 
 interface PackageEditDialogProps {
@@ -19,6 +20,7 @@ export function PackageEditDialog({ open, pkg, onClose, onUpdated }: PackageEdit
   const trackingRef = useRef<HTMLInputElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const [scope, setScope] = useState("shared");
+  const [sharedWith, setSharedWith] = useState<string[]>([]);
   const [phone, setPhone] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -27,6 +29,7 @@ export function PackageEditDialog({ open, pkg, onClose, onUpdated }: PackageEdit
     if (open && pkg) {
       setError("");
       setScope(pkg.scope || "shared");
+      setSharedWith(pkg.shared_with || []);
       // 优先使用快递已保存的手机号，否则从账户获取完整手机号
       if (pkg.phone) {
         setPhone(pkg.phone);
@@ -59,6 +62,7 @@ export function PackageEditDialog({ open, pkg, onClose, onUpdated }: PackageEdit
         tracking_number: trackingNumber,
         item_name: itemName,
         scope,
+        shared_with: scope === "shared" ? sharedWith : undefined,
         phone: phone || undefined,
       });
       onUpdated(updated);
@@ -138,30 +142,12 @@ export function PackageEditDialog({ open, pkg, onClose, onUpdated }: PackageEdit
             </p>
           </div>
 
-          <div>
-            <label className="block text-sm font-medium text-foreground mb-1.5">
-              可见范围
-            </label>
-            <div className="flex gap-2">
-              {[
-                { value: "personal", label: "个人" },
-                { value: "shared", label: "共享" },
-              ].map((s) => (
-                <button
-                  key={s.value}
-                  type="button"
-                  onClick={() => setScope(s.value)}
-                  className={`flex-1 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all duration-200 ${
-                    scope === s.value
-                      ? "bg-blue-100 text-blue-600 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800/30"
-                      : "bg-background text-muted-foreground border-border hover:border-primary/40"
-                  }`}
-                >
-                  {s.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          <ShareSelector
+            scope={scope}
+            sharedWith={sharedWith}
+            onScopeChange={setScope}
+            onSharedWithChange={setSharedWith}
+          />
 
           {error && (
             <p className="text-sm text-destructive font-medium">{error}</p>

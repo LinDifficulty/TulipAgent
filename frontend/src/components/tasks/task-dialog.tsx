@@ -85,7 +85,7 @@ export function TaskDialog({ open, onClose, onCreated, onUpdated, editTask }: Ta
         const result = await updateTask(editTask.id, {
           content,
           start_date: startDate,
-          end_date: endDate || undefined,
+          end_date: endDate || null,
           priority: priority as "low" | "medium" | "high",
           progress,
         });
@@ -94,7 +94,7 @@ export function TaskDialog({ open, onClose, onCreated, onUpdated, editTask }: Ta
         const result = await createTask({
           content,
           start_date: startDate,
-          end_date: endDate || undefined,
+          end_date: endDate || null,
           priority: priority as "low" | "medium" | "high",
           progress,
         });

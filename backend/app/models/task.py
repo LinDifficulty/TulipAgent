@@ -1,7 +1,7 @@
 """工作任务模型"""
 from datetime import datetime, date, timezone
 from typing import Optional
-from sqlalchemy import String, Date, DateTime, Integer, Text, ForeignKey
+from sqlalchemy import String, Date, DateTime, Integer, Text, Boolean, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
 from ..database import Base
 
@@ -16,6 +16,12 @@ class Task(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     priority: Mapped[str] = mapped_column(String(10), nullable=False, default="medium")
     progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # 可见范围 (personal: 仅自己可见, shared: 组内/指定用户共享)
+    scope: Mapped[str] = mapped_column(String(20), default="shared")
+    # 指定共享用户 ID 列表 (JSON 数组字符串)
+    shared_with: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     created_by: Mapped[str] = mapped_column(String(50), nullable=False)
     group_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("user_groups.id"), nullable=True)

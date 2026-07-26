@@ -24,6 +24,11 @@ class Event(Base):
     # 重复规则 (none, daily, weekly, monthly, yearly)
     repeat_rule: Mapped[str] = mapped_column(String(20), default="none")
 
+    # 可见范围 (personal: 仅自己可见, shared: 组内/指定用户共享)
+    scope: Mapped[str] = mapped_column(String(20), default="shared")
+    # 指定共享用户 ID 列表 (JSON 数组字符串)
+    shared_with: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
     # 创建者
     created_by: Mapped[str] = mapped_column(String(50), nullable=False)
     group_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("user_groups.id"), nullable=True)

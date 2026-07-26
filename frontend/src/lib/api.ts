@@ -53,6 +53,8 @@ export interface EventData {
   all_day?: boolean;
   remind_before?: number;
   repeat_rule?: string;
+  scope?: string;
+  shared_with?: string[];
   created_by?: string;
 }
 
@@ -63,6 +65,7 @@ export interface TodoData {
   due_date?: string;
   priority?: "low" | "medium" | "high";
   scope?: string;
+  shared_with?: string[];
   completed?: boolean;
   completed_at?: string;
   deleted?: boolean;
@@ -260,6 +263,7 @@ export interface PackageData {
   last_update?: string;
   tracking_info?: string;
   scope?: string;
+  shared_with?: string[];
   created_by?: string;
   created_at?: string;
   updated_at?: string;
@@ -273,6 +277,7 @@ export interface AnniversaryData {
   date: string;
   repeat_rule?: string;
   scope?: string;
+  shared_with?: string[];
   created_by?: string;
 }
 export interface PackageDetailData extends PackageData {
@@ -283,6 +288,7 @@ export async function createPackage(pkg: {
   tracking_number: string;
   item_name: string;
   scope?: string;
+  shared_with?: string[];
   phone?: string;
 }): Promise<PackageData> {
   const response = await authFetch(`${API_BASE}/api/packages/`, {
@@ -318,7 +324,7 @@ export async function getPackageDetail(id: number): Promise<PackageDetailData> {
 
 export async function updatePackage(
   id: number,
-  data: { tracking_number?: string; item_name?: string; scope?: string; phone?: string }
+  data: { tracking_number?: string; item_name?: string; scope?: string; shared_with?: string[]; phone?: string }
 ): Promise<PackageData> {
   const response = await authFetch(`${API_BASE}/api/packages/${id}`, {
     method: "PUT",
@@ -548,6 +554,8 @@ export interface MeterReadingData {
   cold_water_reading: number;
   hot_water_reading: number;
   notes?: string;
+  scope?: string;
+  shared_with?: string[];
   created_by: string;
   created_at: string;
   updated_at?: string;
@@ -600,6 +608,8 @@ export async function createMeterReading(data: {
   cold_water_reading: number;
   hot_water_reading: number;
   notes?: string;
+  scope?: string;
+  shared_with?: string[];
 }): Promise<MeterReadingData> {
   const response = await authFetch(`${API_BASE}/api/rentals/readings`, {
     method: "POST",
@@ -718,6 +728,19 @@ export async function updateMyProfile(data: {
   return response.json();
 }
 
+// 获取组成员
+export interface GroupMember {
+  id: number;
+  nickname: string;
+}
+
+export async function getGroupMembers(): Promise<GroupMember[]> {
+  const response = await authFetch(`${API_BASE}/api/auth/group-members`, {
+    headers: authHeaders(),
+  });
+  return response.json();
+}
+
 // 工作任务 API
 export interface TaskData {
   id: number;
@@ -726,6 +749,9 @@ export interface TaskData {
   end_date?: string | null;
   priority: string;
   progress: number;
+  archived: boolean;
+  scope: string;
+  shared_with?: string[];
   created_by: string;
   group_id?: number | null;
   created_at: string;
@@ -735,9 +761,11 @@ export interface TaskData {
 export async function createTask(data: {
   content: string;
   start_date?: string;
-  end_date?: string;
+  end_date?: string | null;
   priority?: string;
   progress?: number;
+  scope?: string;
+  shared_with?: string[];
 }): Promise<TaskData> {
   const response = await authFetch(`${API_BASE}/api/tasks/`, {
     method: "POST",
@@ -753,10 +781,12 @@ export async function createTask(data: {
 
 export async function getTasks(params?: {
   priority?: string;
+  archived?: boolean;
   limit?: number;
 }): Promise<TaskData[]> {
   const searchParams = new URLSearchParams();
   if (params?.priority) searchParams.set("priority", params.priority);
+  if (params?.archived) searchParams.set("archived", "true");
   if (params?.limit) searchParams.set("limit", String(params.limit));
 
   const response = await authFetch(`${API_BASE}/api/tasks/?${searchParams}`, {
@@ -770,9 +800,11 @@ export async function updateTask(
   data: {
     content?: string;
     start_date?: string;
-    end_date?: string;
+    end_date?: string | null;
     priority?: string;
     progress?: number;
+    scope?: string;
+    shared_with?: string[];
   }
 ): Promise<TaskData> {
   const response = await authFetch(`${API_BASE}/api/tasks/${id}`, {
@@ -792,6 +824,30 @@ export async function deleteTask(id: number): Promise<void> {
     method: "DELETE",
     headers: authHeaders(),
   });
+}
+
+export async function archiveTask(id: number): Promise<TaskData> {
+  const response = await authFetch(`${API_BASE}/api/tasks/${id}/archive`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "归档工作任务失败");
+  }
+  return response.json();
+}
+
+export async function restoreTask(id: number): Promise<TaskData> {
+  const response = await authFetch(`${API_BASE}/api/tasks/${id}/restore`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.detail || "恢复工作任务失败");
+  }
+  return response.json();
 }
 
 // 管理后台 API
@@ -972,173 +1028,99 @@ export async function adminRemoveGroupMember(
   }
 }
 
-// 证件档案 API
-
-export interface CertField {
-  key: string;
-  label: string;
-  type: "text" | "date" | "select" | "textarea";
-  options?: string[];
-  required?: boolean;
-}
-
-export interface CertTypeConfig {
-  key: string;
-  label: string;
-  icon: string;
-  fields: CertField[];
-}
-
-export interface CertificateData {
+// 购物清单 API
+export interface ShoppingItemData {
   id: number;
-  cert_type: string;
   name: string;
-  owner_name: string;
-  cert_number: string;
-  data: string | null;
-  notes: string | null;
-  attachments: string | null;
+  quantity?: string | null;
+  notes?: string | null;
+  category: string;       // online=网购, offline=线下
+  purchased: boolean;
+  scope: string;          // personal/shared
+  shared_with?: string[];
   created_by: string;
+  group_id?: number | null;
   created_at: string;
-  updated_at: string | null;
+  updated_at?: string | null;
 }
 
-export async function getCertificateTypes(): Promise<CertTypeConfig[]> {
-  const response = await authFetch(`${API_BASE}/api/certificates/types`, {
-    headers: authHeaders(),
-  });
-  const data = await response.json();
-  return data.types;
-}
-
-export async function createCertificate(data: {
-  cert_type: string;
+export async function createShoppingItem(data: {
   name: string;
-  owner_name: string;
-  cert_number: string;
-  data?: Record<string, any>;
+  quantity?: string;
   notes?: string;
-  attachments?: string;
-}): Promise<CertificateData> {
-  const response = await authFetch(`${API_BASE}/api/certificates/`, {
+  category?: string;
+  scope?: string;
+  shared_with?: string[];
+}): Promise<ShoppingItemData> {
+  const response = await authFetch(`${API_BASE}/api/shopping/`, {
     method: "POST",
     headers: authHeaders(),
     body: JSON.stringify(data),
   });
   if (!response.ok) {
     const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || "创建证件失败");
+    throw new Error(err.detail || "创建购物清单项失败");
   }
   return response.json();
 }
 
-export async function getCertificates(params?: {
-  cert_type?: string;
-}): Promise<CertificateData[]> {
+export async function getShoppingItems(params?: {
+  category?: string;
+  purchased?: boolean;
+}): Promise<ShoppingItemData[]> {
   const searchParams = new URLSearchParams();
-  if (params?.cert_type) searchParams.set("cert_type", params.cert_type);
+  if (params?.category) searchParams.set("category", params.category);
+  if (params?.purchased !== undefined)
+    searchParams.set("purchased", String(params.purchased));
 
-  const response = await authFetch(`${API_BASE}/api/certificates/?${searchParams}`, {
-    headers: authHeaders(),
-  });
+  const response = await authFetch(
+    `${API_BASE}/api/shopping/?${searchParams}`,
+    { headers: authHeaders() }
+  );
   return response.json();
 }
 
-export async function getCertificate(id: number): Promise<CertificateData> {
-  const response = await authFetch(`${API_BASE}/api/certificates/${id}`, {
-    headers: authHeaders(),
-  });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || "获取证件失败");
-  }
-  return response.json();
-}
-
-export async function updateCertificate(
+export async function updateShoppingItem(
   id: number,
   data: {
-    cert_type?: string;
     name?: string;
-    owner_name?: string;
-    cert_number?: string;
-    data?: Record<string, any>;
+    quantity?: string;
     notes?: string;
-    attachments?: string;
+    category?: string;
+    purchased?: boolean;
+    scope?: string;
+    shared_with?: string[];
   }
-): Promise<CertificateData> {
-  const response = await authFetch(`${API_BASE}/api/certificates/${id}`, {
+): Promise<ShoppingItemData> {
+  const response = await authFetch(`${API_BASE}/api/shopping/${id}`, {
     method: "PUT",
     headers: authHeaders(),
     body: JSON.stringify(data),
   });
   if (!response.ok) {
     const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || "更新证件失败");
+    throw new Error(err.detail || "更新购物清单项失败");
   }
   return response.json();
 }
 
-export async function deleteCertificate(id: number): Promise<void> {
-  const response = await authFetch(`${API_BASE}/api/certificates/${id}`, {
-    method: "DELETE",
+export async function toggleShoppingItemPurchased(
+  id: number
+): Promise<ShoppingItemData> {
+  const response = await authFetch(`${API_BASE}/api/shopping/${id}/purchase`, {
+    method: "POST",
     headers: authHeaders(),
   });
   if (!response.ok) {
     const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || "删除证件失败");
-  }
-}
-
-/** 获取证件照片的访问 URL */
-export function getCertificatePhotoUrl(certId: number, filename: string): string {
-  const token = getToken();
-  return `${API_BASE}/api/certificates/photos/${certId}/${filename}?token=${token || ""}`;
-}
-
-/** 上传证件照片 */
-export async function uploadCertificatePhotos(
-  certId: number,
-  files: File[]
-): Promise<{ files: string[]; all: string[] }> {
-  const formData = new FormData();
-  files.forEach((f) => formData.append("files", f));
-
-  const token = getToken();
-  const headers: Record<string, string> = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-
-  const response = await fetch(`${API_BASE}/api/certificates/${certId}/photos`, {
-    method: "POST",
-    headers,
-    body: formData,
-  });
-
-  if (response.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("tulip_token");
-      window.location.href = "/login";
-    }
-    throw new Error("认证已过期，请重新登录");
-  }
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || "上传照片失败");
+    throw new Error(err.detail || "切换购买状态失败");
   }
   return response.json();
 }
 
-/** 删除证件照片 */
-export async function deleteCertificatePhoto(
-  certId: number,
-  filename: string
-): Promise<void> {
-  const response = await authFetch(
-    `${API_BASE}/api/certificates/${certId}/photos/${filename}`,
-    { method: "DELETE", headers: authHeaders() }
-  );
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.detail || "删除照片失败");
-  }
+export async function deleteShoppingItem(id: number): Promise<void> {
+  await authFetch(`${API_BASE}/api/shopping/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
 }

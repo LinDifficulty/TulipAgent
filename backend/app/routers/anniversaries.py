@@ -1,4 +1,5 @@
 """纪念日 API 路由"""
+import json
 from datetime import datetime, date, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,6 +11,10 @@ from ..database import get_db
 from ..models import Anniversary
 from ..models.account import Account
 from ..auth import get_current_account
+from ._sharing_utils import (
+    build_access_filter, can_access_item, can_modify_item,
+    shared_with_to_json, shared_with_from_json,
+)
 
 router = APIRouter(prefix="/api/anniversaries", tags=["anniversaries"])
 
@@ -21,6 +26,7 @@ class AnniversaryCreate(BaseModel):
     date: str  # YYYY-MM-DD
     repeat_rule: str = "yearly"
     scope: str = "shared"  # personal/shared
+    shared_with: Optional[list[str]] = None
 
 
 class AnniversaryUpdate(BaseModel):
@@ -30,6 +36,7 @@ class AnniversaryUpdate(BaseModel):
     date: Optional[str] = None
     repeat_rule: Optional[str] = None
     scope: Optional[str] = None
+    shared_with: Optional[list[str]] = None
 
 
 class AnniversaryResponse(BaseModel):
@@ -40,10 +47,24 @@ class AnniversaryResponse(BaseModel):
     date: date
     repeat_rule: str
     scope: str
+    shared_with: Optional[list[str]] = None
     created_by: str
 
     class Config:
         from_attributes = True
+
+    @classmethod
+    def from_orm_model(cls, item: Anniversary) -> "AnniversaryResponse":
+        return cls(
+            id=item.id,
+            title=item.title,
+            description=item.description,
+            date=item.date,
+            repeat_rule=item.repeat_rule,
+            scope=item.scope,
+            shared_with=shared_with_from_json(item.shared_with),
+            created_by=item.created_by,
+        )
 
 
 @router.post("/", response_model=AnniversaryResponse)
@@ -59,13 +80,14 @@ async def create_anniversary(
         date=datetime.strptime(data.date, "%Y-%m-%d").date(),
         repeat_rule=data.repeat_rule,
         scope=data.scope,
+        shared_with=shared_with_to_json(data.shared_with) if data.scope == "shared" else None,
         created_by=str(account.id),
         group_id=account.group_id if data.scope == "shared" else None,
     )
     db.add(anniversary)
     await db.commit()
     await db.refresh(anniversary)
-    return anniversary
+    return AnniversaryResponse.from_orm_model(anniversary)
 
 
 @router.get("/", response_model=list[AnniversaryResponse])
@@ -73,20 +95,14 @@ async def list_anniversaries(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取纪念日列表（同组共享 + 个人）"""
+    """获取纪念日列表（同组共享 + 指定用户共享 + 个人）"""
     query = select(Anniversary)
 
-    if account.group_id is not None:
-        query = query.where(or_(
-            Anniversary.group_id == account.group_id,
-            Anniversary.created_by == str(account.id),
-        ))
-    else:
-        query = query.where(Anniversary.created_by == str(account.id))
+    query = query.where(build_access_filter(Anniversary, account.id, account.group_id))
 
     query = query.order_by(Anniversary.date)
     result = await db.execute(query)
-    return result.scalars().all()
+    return [AnniversaryResponse.from_orm_model(r) for r in result.scalars().all()]
 
 
 @router.get("/{anniversary_id}", response_model=AnniversaryResponse)
@@ -100,13 +116,11 @@ async def get_anniversary(
     if not anniversary:
         raise HTTPException(status_code=404, detail="纪念日不存在")
 
-    # 权限检查：自己创建的 或 同组共享的均可访问
-    is_owner = anniversary.created_by == str(account.id)
-    in_group = account.group_id is not None and anniversary.group_id == account.group_id
-    if not is_owner and not in_group:
+    # 权限检查：自己创建的、同组共享的、或指定共享的均可访问
+    if not can_access_item(anniversary, account.id, account.group_id):
         raise HTTPException(status_code=403, detail="无权访问此纪念日")
 
-    return anniversary
+    return AnniversaryResponse.from_orm_model(anniversary)
 
 
 @router.put("/{anniversary_id}", response_model=AnniversaryResponse)
@@ -122,9 +136,7 @@ async def update_anniversary(
         raise HTTPException(status_code=404, detail="纪念日不存在")
 
     # 权限检查：仅创建者或管理员可修改
-    is_owner = anniversary.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    if not is_owner and not is_admin:
+    if not can_modify_item(anniversary, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此纪念日")
 
     if data.title is not None:
@@ -138,11 +150,13 @@ async def update_anniversary(
     if data.scope is not None:
         anniversary.scope = data.scope
         anniversary.group_id = account.group_id if data.scope == "shared" else None
+    if data.shared_with is not None:
+        anniversary.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
 
     anniversary.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(anniversary)
-    return anniversary
+    return AnniversaryResponse.from_orm_model(anniversary)
 
 
 @router.delete("/{anniversary_id}")
@@ -157,9 +171,7 @@ async def delete_anniversary(
         raise HTTPException(status_code=404, detail="纪念日不存在")
 
     # 权限检查：仅创建者或管理员可删除
-    is_owner = anniversary.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    if not is_owner and not is_admin:
+    if not can_modify_item(anniversary, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权删除此纪念日")
 
     title = anniversary.title

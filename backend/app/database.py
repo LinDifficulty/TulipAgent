@@ -99,6 +99,27 @@ async def init_db():
                 await conn.execute(text("ALTER TABLE memories_new RENAME TO memories"))
         except Exception:
             logger.warning("Memories table migration skipped (table may not exist yet)")
+        # 自动迁移：给 tasks 表添加 archived 列
+        try:
+            await conn.execute(
+                text("ALTER TABLE tasks ADD COLUMN archived BOOLEAN DEFAULT 0 NOT NULL")
+            )
+        except Exception:
+            logger.debug("Column archived already exists on tasks, skipping")
+        # 自动迁移：给 tasks 表添加 scope 列
+        try:
+            await conn.execute(
+                text("ALTER TABLE tasks ADD COLUMN scope VARCHAR(20) DEFAULT 'shared' NOT NULL")
+            )
+        except Exception:
+            logger.debug("Column scope already exists on tasks, skipping")
+        # 自动迁移：给 tasks 表添加 shared_with 列
+        try:
+            await conn.execute(
+                text("ALTER TABLE tasks ADD COLUMN shared_with TEXT")
+            )
+        except Exception:
+            logger.debug("Column shared_with already exists on tasks, skipping")
         # 自动迁移：给 meter_readings 表添加 group_id 列
         try:
             await conn.execute(
@@ -106,6 +127,30 @@ async def init_db():
             )
         except Exception:
             logger.debug("Column group_id already exists on meter_readings, skipping")
+        # ── 共享功能重构：为各表添加 shared_with 和 scope 列 ──
+        # shared_with: 指定共享用户 ID 的 JSON 数组
+        # scope: 对于原本没有 scope 的表，添加 scope 列
+        shared_with_tables = [
+            "todos", "packages", "anniversaries",
+            "shopping_items", "events", "meter_readings",
+        ]
+        for table in shared_with_tables:
+            try:
+                await conn.execute(
+                    text(f"ALTER TABLE {table} ADD COLUMN shared_with TEXT")
+                )
+            except Exception:
+                logger.debug(f"Column shared_with already exists on {table}, skipping")
+
+        # 给原本没有 scope 的表添加 scope 列
+        scope_tables = ["events", "meter_readings"]
+        for table in scope_tables:
+            try:
+                await conn.execute(
+                    text(f"ALTER TABLE {table} ADD COLUMN scope VARCHAR(20) DEFAULT 'shared' NOT NULL")
+                )
+            except Exception:
+                logger.debug(f"Column scope already exists on {table}, skipping")
 
 
 async def close_db():

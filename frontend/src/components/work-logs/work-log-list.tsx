@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,6 +12,7 @@ import {
   ChevronRight,
   BookOpen,
   Pencil,
+  X,
 } from "lucide-react";
 import {
   getWorkLogs,
@@ -43,6 +45,7 @@ export function WorkLogList() {
 
   const [confirmDeleteLogId, setConfirmDeleteLogId] = useState<number | null>(null);
   const [confirmDeleteContent, setConfirmDeleteContent] = useState<{ logId: number; index: number } | null>(null);
+  const [detailContent, setDetailContent] = useState<{ content: string; logDate: string } | null>(null);
 
   const loadLogs = useCallback(async () => {
     try {
@@ -369,7 +372,8 @@ export function WorkLogList() {
                   {log.contents.map((item) => (
                     <div
                       key={item.index}
-                      className="group flex items-start gap-2 px-3.5 py-2.5 hover:bg-muted/20 transition-colors"
+                      className="group flex items-start gap-2 px-3.5 py-2.5 hover:bg-muted/20 transition-colors cursor-pointer"
+                      onClick={() => setDetailContent({ content: item.content, logDate: log.log_date })}
                     >
                       <p className="flex-1 text-[13px] text-foreground leading-relaxed">
                         {item.content}
@@ -379,7 +383,7 @@ export function WorkLogList() {
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 hover:bg-primary/10 hover:text-primary"
-                          onClick={() => handleStartEdit(log.id, item.index, item.content, log.log_date)}
+                          onClick={(e) => { e.stopPropagation(); handleStartEdit(log.id, item.index, item.content, log.log_date); }}
                         >
                           <Pencil className="h-3 w-3" />
                         </Button>
@@ -387,7 +391,7 @@ export function WorkLogList() {
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 hover:bg-destructive/10 hover:text-destructive"
-                          onClick={() => handleDeleteContent(log.id, item.index)}
+                          onClick={(e) => { e.stopPropagation(); handleDeleteContent(log.id, item.index); }}
                         >
                           <Trash2 className="h-3 w-3" />
                         </Button>
@@ -439,6 +443,45 @@ export function WorkLogList() {
       title="删除全部工作日志"
       message="确定删除这天的所有工作日志吗？"
     />
+
+      {/* 工作内容详情预览 */}
+      {detailContent && createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center">
+          <div
+            className="absolute inset-0 bg-black/40 backdrop-blur-sm animate-fade-in"
+            onClick={() => setDetailContent(null)}
+          />
+          <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 animate-fade-in-up">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+              <div className="flex items-center gap-2.5">
+                <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-primary/10 dark:bg-primary/20">
+                  <BookOpen className="h-4 w-4 text-primary" />
+                </div>
+                <h2 className="text-base font-semibold text-foreground">工作内容</h2>
+              </div>
+              <button
+                onClick={() => setDetailContent(null)}
+                className="h-8 w-8 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Calendar className="h-3.5 w-3.5" />
+                <span className="text-foreground font-medium">{formatDate(detailContent.logDate)}</span>
+              </div>
+              <p className="text-sm text-foreground leading-relaxed whitespace-pre-wrap">
+                {detailContent.content}
+              </p>
+            </div>
+            <div className="flex justify-end px-5 py-3 border-t border-border">
+              <Button variant="ghost" onClick={() => setDetailContent(null)}>关闭</Button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
     </>
   );
 }

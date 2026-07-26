@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { DatePicker } from "@/components/ui/date-time-picker";
 import { X, Gift, CalendarDays } from "lucide-react";
 import { updateAnniversary, AnniversaryData } from "@/lib/api";
+import { ShareSelector } from "@/components/ui/share-selector";
 
 interface AnniversaryEditDialogProps {
   open: boolean;
@@ -26,6 +27,7 @@ export function AnniversaryEditDialog({
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [repeatRule, setRepeatRule] = useState("yearly");
   const [scope, setScope] = useState("shared");
+  const [sharedWith, setSharedWith] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -37,6 +39,7 @@ export function AnniversaryEditDialog({
       setAnniversaryDate(anniversary.date);
       setRepeatRule(anniversary.repeat_rule || "yearly");
       setScope(anniversary.scope || "shared");
+      setSharedWith(anniversary.shared_with || []);
       setError("");
     }
   }, [open, anniversary]);
@@ -73,6 +76,7 @@ export function AnniversaryEditDialog({
         date: anniversaryDate,
         repeat_rule: repeatRule,
         scope,
+        shared_with: scope === "shared" ? sharedWith : undefined,
       };
       const updated = await updateAnniversary(anniversary.id, data);
       onUpdated(updated);
@@ -178,30 +182,12 @@ export function AnniversaryEditDialog({
             </div>
           </div>
 
-          <div>
-            <label className="block text-sm font-medium text-foreground mb-1.5">
-              可见范围
-            </label>
-            <div className="flex gap-2">
-              {[
-                { value: "personal", label: "个人" },
-                { value: "shared", label: "共享" },
-              ].map((s) => (
-                <button
-                  key={s.value}
-                  type="button"
-                  onClick={() => setScope(s.value)}
-                  className={`flex-1 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all duration-200 ${
-                    scope === s.value
-                      ? "bg-blue-100 text-blue-600 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800/30"
-                      : "bg-background text-muted-foreground border-border hover:border-primary/40"
-                  }`}
-                >
-                  {s.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          <ShareSelector
+            scope={scope}
+            sharedWith={sharedWith}
+            onScopeChange={setScope}
+            onSharedWithChange={setSharedWith}
+          />
 
           {error && (
             <p className="text-sm text-destructive font-medium">{error}</p>

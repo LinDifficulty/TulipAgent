@@ -15,10 +15,11 @@ import { WorkHub } from "@/components/work/work-hub";
 import { WorkLogList } from "@/components/work-logs/work-log-list";
 import { RentalList } from "@/components/rentals/rental-list";
 import { TaskList } from "@/components/tasks/task-list";
+import { ShoppingList } from "@/components/shopping/shopping-list";
 import { MessageSquare, Briefcase, ArrowLeft, Loader2, History } from "lucide-react";
 import { UserMenu } from "@/components/profile/user-menu";
 
-type WorkView = null | "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks";
+type WorkView = null | "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks" | "shopping";
 
 const STORAGE_KEY = "tulip_last_session_id";
 
@@ -54,7 +55,7 @@ function WorkContent({
   workView: WorkView;
   onBack: () => void;
 }) {
-  const titles = { events: "日程管理", todos: "待办事项", packages: "快递追踪", anniversaries: "纪念日", worklogs: "工作日志", rentals: "租房水电", tasks: "工作任务" };
+  const titles = { events: "日程管理", todos: "待办事项", packages: "快递追踪", anniversaries: "纪念日", worklogs: "工作日志", rentals: "租房水电", tasks: "工作任务", shopping: "购物清单" };
   if (!workView) return null;
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -76,6 +77,7 @@ function WorkContent({
         {workView === "worklogs" && <WorkLogList />}
         {workView === "rentals" && <RentalList />}
         {workView === "tasks" && <TaskList />}
+        {workView === "shopping" && <ShoppingList />}
       </div>
     </div>
   );
@@ -127,13 +129,16 @@ export default function Home() {
     }
   }, [isLoading, isAuthenticated, router]);
 
-  // 点击进入快递追踪/工作任务时触发对应组件实例从数据库拉取最新数据
+  // 点击进入子页面时触发对应组件实例从数据库拉取最新数据
   useEffect(() => {
     if (workView === "packages") {
       emitDataChange("packages");
     }
     if (workView === "tasks") {
       emitDataChange("tasks");
+    }
+    if (workView === "shopping") {
+      emitDataChange("shopping");
     }
   }, [workView]);
 

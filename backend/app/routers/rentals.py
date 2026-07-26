@@ -1,4 +1,5 @@
 """租房水电 API 路由"""
+import json
 from datetime import datetime, date, timedelta, timezone
 import calendar
 from typing import Optional
@@ -12,6 +13,10 @@ from ..models.rental import MeterReading
 from ..models.account import Account
 from ..auth import get_current_account
 from ..config import get_settings
+from ._sharing_utils import (
+    build_access_filter, can_access_item, can_modify_item,
+    shared_with_to_json, shared_with_from_json,
+)
 
 router = APIRouter(prefix="/api/rentals", tags=["rentals"])
 
@@ -24,6 +29,8 @@ class MeterReadingCreate(BaseModel):
     cold_water_reading: float
     hot_water_reading: float
     notes: Optional[str] = None
+    scope: str = "shared"  # personal/shared
+    shared_with: Optional[list[str]] = None
 
 
 class MeterReadingUpdate(BaseModel):
@@ -32,6 +39,8 @@ class MeterReadingUpdate(BaseModel):
     cold_water_reading: Optional[float] = None
     hot_water_reading: Optional[float] = None
     notes: Optional[str] = None
+    scope: Optional[str] = None
+    shared_with: Optional[list[str]] = None
 
 
 class MeterReadingResponse(BaseModel):
@@ -41,12 +50,30 @@ class MeterReadingResponse(BaseModel):
     cold_water_reading: float
     hot_water_reading: float
     notes: Optional[str]
+    scope: str = "shared"
+    shared_with: Optional[list[str]] = None
     created_by: str
     created_at: datetime
     updated_at: Optional[datetime]
 
     class Config:
         from_attributes = True
+
+    @classmethod
+    def from_orm_model(cls, reading: MeterReading) -> "MeterReadingResponse":
+        return cls(
+            id=reading.id,
+            reading_date=reading.reading_date,
+            electricity_reading=reading.electricity_reading,
+            cold_water_reading=reading.cold_water_reading,
+            hot_water_reading=reading.hot_water_reading,
+            notes=reading.notes,
+            scope=reading.scope,
+            shared_with=shared_with_from_json(reading.shared_with),
+            created_by=reading.created_by,
+            created_at=reading.created_at,
+            updated_at=reading.updated_at,
+        )
 
 
 class MonthlyUsageItem(BaseModel):
@@ -247,13 +274,15 @@ async def create_meter_reading(
         cold_water_reading=data.cold_water_reading,
         hot_water_reading=data.hot_water_reading,
         notes=data.notes,
+        scope=data.scope,
+        shared_with=shared_with_to_json(data.shared_with) if data.scope == "shared" else None,
         created_by=str(account.id),
-        group_id=account.group_id,
+        group_id=account.group_id if data.scope == "shared" else None,
     )
     db.add(reading)
     await db.commit()
     await db.refresh(reading)
-    return reading
+    return MeterReadingResponse.from_orm_model(reading)
 
 
 @router.get("/readings", response_model=list[MeterReadingResponse])
@@ -264,16 +293,10 @@ async def list_meter_readings(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取抄表记录列表（同组共享）"""
+    """获取抄表记录列表（同组共享 + 指定用户共享 + 个人）"""
     query = select(MeterReading)
 
-    if account.group_id is not None:
-        query = query.where(or_(
-            MeterReading.group_id == account.group_id,
-            MeterReading.created_by == str(account.id),
-        ))
-    else:
-        query = query.where(MeterReading.created_by == str(account.id))
+    query = query.where(build_access_filter(MeterReading, account.id, account.group_id))
 
     if start_date:
         start = datetime.strptime(start_date, "%Y-%m-%d").date()
@@ -284,7 +307,7 @@ async def list_meter_readings(
 
     query = query.order_by(MeterReading.reading_date.desc()).limit(limit)
     result = await db.execute(query)
-    return result.scalars().all()
+    return [MeterReadingResponse.from_orm_model(r) for r in result.scalars().all()]
 
 
 @router.get("/readings/{reading_id}", response_model=MeterReadingResponse)
@@ -298,15 +321,10 @@ async def get_meter_reading(
     if not reading:
         raise HTTPException(status_code=404, detail="抄表记录不存在")
 
-    is_owner = reading.created_by == str(account.id)
-    is_same_group = (
-        reading.group_id is not None
-        and account.group_id == reading.group_id
-    )
-    if not is_owner and not is_same_group:
+    if not can_access_item(reading, account.id, account.group_id):
         raise HTTPException(status_code=403, detail="无权查看此抄表记录")
 
-    return reading
+    return MeterReadingResponse.from_orm_model(reading)
 
 
 @router.put("/readings/{reading_id}", response_model=MeterReadingResponse)
@@ -321,7 +339,7 @@ async def update_meter_reading(
     if not reading:
         raise HTTPException(status_code=404, detail="抄表记录不存在")
 
-    if reading.created_by != str(account.id):
+    if not can_modify_item(reading, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此抄表记录")
 
     if data.reading_date is not None:
@@ -345,11 +363,16 @@ async def update_meter_reading(
         reading.hot_water_reading = data.hot_water_reading
     if data.notes is not None:
         reading.notes = data.notes
+    if data.scope is not None:
+        reading.scope = data.scope
+        reading.group_id = account.group_id if data.scope == "shared" else None
+    if data.shared_with is not None:
+        reading.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
 
     reading.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(reading)
-    return reading
+    return MeterReadingResponse.from_orm_model(reading)
 
 
 @router.delete("/readings/{reading_id}")
@@ -363,7 +386,7 @@ async def delete_meter_reading(
     if not reading:
         raise HTTPException(status_code=404, detail="抄表记录不存在")
 
-    if reading.created_by != str(account.id):
+    if not can_modify_item(reading, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权删除此抄表记录")
 
     await db.delete(reading)
@@ -388,14 +411,9 @@ async def get_monthly_summary(
     query_start = date(target_year - 1, 12, 1)
     query_end = date(target_year, 12, 31)
 
-    query = select(MeterReading)
-    if account.group_id is not None:
-        query = query.where(or_(
-            MeterReading.group_id == account.group_id,
-            MeterReading.created_by == str(account.id),
-        ))
-    else:
-        query = query.where(MeterReading.created_by == str(account.id))
+    query = select(MeterReading).where(
+        build_access_filter(MeterReading, account.id, account.group_id)
+    )
 
     query = query.where(
         and_(

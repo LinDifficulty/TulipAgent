@@ -20,8 +20,10 @@ class Todo(Base):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
 
-    # 可见范围 (personal: 仅自己可见, shared: 组内共享)
+    # 可见范围 (personal: 仅自己可见, shared: 组内/指定用户共享)
     scope: Mapped[str] = mapped_column(String(20), default="shared")
+    # 指定共享用户 ID 列表 (JSON 数组字符串，如 '["1","2"]')
+    shared_with: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # 创建者
     created_by: Mapped[str] = mapped_column(String(50), nullable=False)

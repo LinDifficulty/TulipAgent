@@ -1,4 +1,5 @@
 """待办事项 API 路由"""
+import json
 from datetime import datetime, date, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,6 +11,10 @@ from ..database import get_db
 from ..models import Todo
 from ..models.account import Account
 from ..auth import get_current_account
+from ._sharing_utils import (
+    build_access_filter, can_access_item, can_modify_item,
+    shared_with_to_json, shared_with_from_json,
+)
 
 router = APIRouter(prefix="/api/todos", tags=["todos"])
 
@@ -21,6 +26,7 @@ class TodoCreate(BaseModel):
     due_date: Optional[str] = None  # YYYY-MM-DD
     priority: str = "medium"  # low/medium/high
     scope: str = "shared"  # personal/shared
+    shared_with: Optional[list[str]] = None  # 指定共享用户 ID 列表
 
 
 class TodoUpdate(BaseModel):
@@ -31,6 +37,7 @@ class TodoUpdate(BaseModel):
     priority: Optional[str] = None
     completed: Optional[bool] = None
     scope: Optional[str] = None
+    shared_with: Optional[list[str]] = None
 
 
 class TodoResponse(BaseModel):
@@ -44,11 +51,30 @@ class TodoResponse(BaseModel):
     completed: bool
     completed_at: Optional[datetime]
     deleted: bool
+    shared_with: Optional[list[str]] = None
     created_by: str
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+    @classmethod
+    def from_orm_model(cls, todo: Todo) -> "TodoResponse":
+        """从 ORM 模型构建响应，解析 shared_with JSON"""
+        return cls(
+            id=todo.id,
+            title=todo.title,
+            description=todo.description,
+            due_date=todo.due_date,
+            priority=todo.priority,
+            scope=todo.scope,
+            completed=todo.completed,
+            completed_at=todo.completed_at,
+            deleted=todo.deleted,
+            shared_with=shared_with_from_json(todo.shared_with),
+            created_by=todo.created_by,
+            created_at=todo.created_at,
+        )
 
 
 @router.post("/", response_model=TodoResponse)
@@ -64,13 +90,14 @@ async def create_todo(
         due_date=datetime.strptime(todo_data.due_date, "%Y-%m-%d").date() if todo_data.due_date else None,
         priority=todo_data.priority,
         scope=todo_data.scope,
+        shared_with=shared_with_to_json(todo_data.shared_with) if todo_data.scope == "shared" else None,
         created_by=str(account.id),
         group_id=account.group_id if todo_data.scope == "shared" else None,
     )
     db.add(todo)
     await db.commit()
     await db.refresh(todo)
-    return todo
+    return TodoResponse.from_orm_model(todo)
 
 
 @router.get("/", response_model=list[TodoResponse])
@@ -79,17 +106,11 @@ async def list_todos(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取待办列表（同组共享 + 个人）"""
+    """获取待办列表（同组共享 + 指定用户共享 + 个人）"""
     query = select(Todo)
 
-    # 按用户组过滤：组内共享 + 自己创建的（含个人）
-    if account.group_id is not None:
-        query = query.where(or_(
-            Todo.group_id == account.group_id,
-            Todo.created_by == str(account.id),
-        ))
-    else:
-        query = query.where(Todo.created_by == str(account.id))
+    # 按用户组和指定用户过滤
+    query = query.where(build_access_filter(Todo, account.id, account.group_id))
 
     # 始终过滤已删除的待办
     query = query.where(Todo.deleted == False)
@@ -106,7 +127,7 @@ async def list_todos(
     )
     query = query.order_by(priority_order, Todo.due_date)
     result = await db.execute(query)
-    return result.scalars().all()
+    return [TodoResponse.from_orm_model(t) for t in result.scalars().all()]
 
 
 @router.put("/{todo_id}", response_model=TodoResponse)
@@ -122,9 +143,7 @@ async def update_todo(
         raise HTTPException(status_code=404, detail="待办不存在")
 
     # 权限检查：仅创建者或管理员可编辑
-    is_owner = todo.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    if not is_owner and not is_admin:
+    if not can_modify_item(todo, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此待办")
 
     if todo_data.title is not None:
@@ -147,10 +166,12 @@ async def update_todo(
     if todo_data.scope is not None:
         todo.scope = todo_data.scope
         todo.group_id = account.group_id if todo_data.scope == "shared" else None
+    if todo_data.shared_with is not None:
+        todo.shared_with = shared_with_to_json(todo_data.shared_with) if todo_data.scope == "shared" else None
 
     await db.commit()
     await db.refresh(todo)
-    return todo
+    return TodoResponse.from_orm_model(todo)
 
 
 @router.post("/{todo_id}/complete", response_model=TodoResponse)
@@ -164,22 +185,15 @@ async def complete_todo(
     if not todo:
         raise HTTPException(status_code=404, detail="待办不存在")
 
-    # 权限检查：创建者、管理员，或同组成员可操作共享待办
-    is_owner = todo.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    is_same_group = (
-        todo.scope == "shared"
-        and todo.group_id is not None
-        and account.group_id == todo.group_id
-    )
-    if not is_owner and not is_admin and not is_same_group:
+    # 权限检查：创建者、管理员，或共享成员可操作
+    if not can_access_item(todo, account.id, account.group_id):
         raise HTTPException(status_code=403, detail="无权操作此待办")
 
     todo.completed = True
     todo.completed_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(todo)
-    return todo
+    return TodoResponse.from_orm_model(todo)
 
 
 @router.post("/{todo_id}/restore", response_model=TodoResponse)
@@ -193,22 +207,15 @@ async def restore_todo(
     if not todo:
         raise HTTPException(status_code=404, detail="待办不存在")
 
-    # 权限检查：创建者、管理员，或同组成员可操作共享待办
-    is_owner = todo.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    is_same_group = (
-        todo.scope == "shared"
-        and todo.group_id is not None
-        and account.group_id == todo.group_id
-    )
-    if not is_owner and not is_admin and not is_same_group:
+    # 权限检查：创建者、管理员，或共享成员可操作
+    if not can_access_item(todo, account.id, account.group_id):
         raise HTTPException(status_code=403, detail="无权操作此待办")
 
     todo.completed = False
     todo.completed_at = None
     await db.commit()
     await db.refresh(todo)
-    return todo
+    return TodoResponse.from_orm_model(todo)
 
 
 @router.delete("/{todo_id}")
@@ -223,9 +230,7 @@ async def delete_todo(
         raise HTTPException(status_code=404, detail="待办不存在")
 
     # 权限检查：仅创建者或管理员可删除
-    is_owner = todo.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    if not is_owner and not is_admin:
+    if not can_modify_item(todo, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权删除此待办")
 
     todo.deleted = True

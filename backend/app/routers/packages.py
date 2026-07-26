@@ -17,6 +17,10 @@ from ..models.account import Account
 from ..config import get_settings
 from ..auth import get_current_account
 from ..services.package_service import detect_carrier, refresh_package_status
+from ._sharing_utils import (
+    build_access_filter, can_access_item, can_modify_item,
+    shared_with_to_json, shared_with_from_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,7 @@ class PackageCreate(BaseModel):
     item_name: str
     scope: str = "shared"  # personal/shared
     phone: Optional[str] = None  # 手机号（可选，顺丰/中通等需要完整手机号）
+    shared_with: Optional[list[str]] = None
 
 
 class PackageUpdate(BaseModel):
@@ -37,6 +42,7 @@ class PackageUpdate(BaseModel):
     item_name: Optional[str] = None
     scope: Optional[str] = None
     phone: Optional[str] = None  # 手机号（可选）
+    shared_with: Optional[list[str]] = None
 
 
 class PackageResponse(BaseModel):
@@ -51,12 +57,32 @@ class PackageResponse(BaseModel):
     last_update: Optional[str]
     tracking_info: Optional[str]
     scope: str
+    shared_with: Optional[list[str]] = None
     created_by: str
     created_at: datetime
     updated_at: Optional[datetime]
 
     class Config:
         from_attributes = True
+
+    @classmethod
+    def from_orm_model(cls, pkg: Package) -> "PackageResponse":
+        return cls(
+            id=pkg.id,
+            tracking_number=pkg.tracking_number,
+            item_name=pkg.item_name,
+            phone=pkg.phone,
+            carrier_code=pkg.carrier_code,
+            carrier_name=pkg.carrier_name,
+            status=pkg.status,
+            last_update=pkg.last_update,
+            tracking_info=pkg.tracking_info,
+            scope=pkg.scope,
+            shared_with=shared_with_from_json(pkg.shared_with),
+            created_by=pkg.created_by,
+            created_at=pkg.created_at,
+            updated_at=pkg.updated_at,
+        )
 
 
 class PackageDetailResponse(PackageResponse):
@@ -165,13 +191,14 @@ async def create_package(
         last_update=tracking_data["last_update"],
         tracking_info=json.dumps(tracking_data["tracking_info"], ensure_ascii=False),
         scope=pkg_data.scope,
+        shared_with=shared_with_to_json(pkg_data.shared_with) if pkg_data.scope == "shared" else None,
         created_by=str(account.id),
         group_id=account.group_id if pkg_data.scope == "shared" else None,
     )
     db.add(package)
     await db.commit()
     await db.refresh(package)
-    return package
+    return PackageResponse.from_orm_model(package)
 
 
 @router.get("/", response_model=list[PackageResponse])
@@ -180,23 +207,16 @@ async def list_packages(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取快递列表（同组共享 + 个人）"""
+    """获取快递列表（同组共享 + 指定用户共享 + 个人）"""
     query = select(Package)
 
-    # 按用户组过滤：组内共享 + 自己创建的（含个人）
-    if account.group_id is not None:
-        query = query.where(or_(
-            Package.group_id == account.group_id,
-            Package.created_by == str(account.id),
-        ))
-    else:
-        query = query.where(Package.created_by == str(account.id))
+    query = query.where(build_access_filter(Package, account.id, account.group_id))
 
     if status:
         query = query.where(Package.status == status)
     query = query.order_by(Package.created_at.desc())
     result = await db.execute(query)
-    return result.scalars().all()
+    return [PackageResponse.from_orm_model(p) for p in result.scalars().all()]
 
 
 @router.get("/{package_id}", response_model=PackageDetailResponse)
@@ -210,10 +230,8 @@ async def get_package(
     if not package:
         raise HTTPException(status_code=404, detail="快递不存在")
 
-    # 权限检查：自己创建的 或 同组共享的均可访问
-    is_owner = package.created_by == str(account.id)
-    in_group = account.group_id is not None and package.group_id == account.group_id
-    if not is_owner and not in_group:
+    # 权限检查：自己创建的、同组共享的、或指定共享的均可访问
+    if not can_access_item(package, account.id, account.group_id):
         raise HTTPException(status_code=403, detail="无权访问此快递")
 
     # 解析物流轨迹
@@ -243,9 +261,7 @@ async def update_package(
         raise HTTPException(status_code=404, detail="快递不存在")
 
     # 权限检查：仅创建者或管理员可修改
-    is_owner = package.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    if not is_owner and not is_admin:
+    if not can_modify_item(package, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此快递")
 
     # 如果修改了单号，检查是否与其他记录冲突
@@ -275,11 +291,13 @@ async def update_package(
     if pkg_data.scope is not None:
         package.scope = pkg_data.scope
         package.group_id = account.group_id if pkg_data.scope == "shared" else None
+    if pkg_data.shared_with is not None:
+        package.shared_with = shared_with_to_json(pkg_data.shared_with) if pkg_data.scope == "shared" else None
 
     package.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(package)
-    return package
+    return PackageResponse.from_orm_model(package)
 
 
 @router.post("/{package_id}/refresh", response_model=PackageResponse)
@@ -308,7 +326,7 @@ async def refresh_package(
 
     await db.commit()
     await db.refresh(package)
-    return package
+    return PackageResponse.from_orm_model(package)
 
 
 @router.delete("/{package_id}")
@@ -323,9 +341,7 @@ async def delete_package(
         raise HTTPException(status_code=404, detail="快递不存在")
 
     # 权限检查：仅创建者或管理员可删除
-    is_owner = package.created_by == str(account.id)
-    is_admin = account.role == "admin"
-    if not is_owner and not is_admin:
+    if not can_modify_item(package, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权删除此快递")
 
     await db.delete(package)

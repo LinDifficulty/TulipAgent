@@ -142,3 +142,32 @@ async def update_profile(
     await db.commit()
     await db.refresh(account)
     return AccountInfo.model_validate(account)
+
+
+class GroupMemberInfo(BaseModel):
+    """组成员信息"""
+    id: int
+    nickname: str
+
+    class Config:
+        from_attributes = True
+
+
+@router.get("/group-members", response_model=list[GroupMemberInfo])
+async def get_group_members(
+    account: Account = Depends(get_current_account),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取当前用户所在组的所有成员（用于共享选择）"""
+    if account.group_id is None:
+        return []
+
+    result = await db.execute(
+        select(Account).where(
+            Account.group_id == account.group_id,
+            Account.id != account.id,  # 不包括自己
+            Account.is_active == True,
+        )
+    )
+    members = result.scalars().all()
+    return [GroupMemberInfo(id=m.id, nickname=m.nickname) for m in members]

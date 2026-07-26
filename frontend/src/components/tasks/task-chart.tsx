@@ -1,8 +1,6 @@
 "use client";
 
 import { useMemo } from "react";
-import ReactECharts from "echarts-for-react";
-import type { EChartsOption } from "echarts";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { TaskData } from "@/lib/api";
 import { BarChart3, TrendingUp } from "lucide-react";
@@ -24,232 +22,112 @@ const PRIORITY_LABELS: Record<string, string> = {
   low: "低",
 };
 
+const PRIORITY_BG: Record<string, string> = {
+  high: "bg-red-100 dark:bg-red-900/40",
+  medium: "bg-amber-100 dark:bg-amber-900/40",
+  low: "bg-emerald-100 dark:bg-emerald-900/40",
+};
+
+const PRIORITY_TEXT: Record<string, string> = {
+  high: "text-red-600 dark:text-red-400",
+  medium: "text-amber-600 dark:text-amber-400",
+  low: "text-emerald-600 dark:text-emerald-400",
+};
+
+const PRIORITY_BAR_BG: Record<string, string> = {
+  high: "bg-red-500",
+  medium: "bg-amber-500",
+  low: "bg-emerald-500",
+};
+
 function toTs(dateStr: string): number {
   return new Date(dateStr + "T00:00:00").getTime();
 }
 
 function formatMD(ts: number): string {
   const d = new Date(ts);
-  return `${d.getMonth() + 1}/${d.getDate()}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
 function formatFull(ts: number): string {
   const d = new Date(ts);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
-function getEChartsOption(tasks: TaskData[]): EChartsOption {
-  // Return a minimal valid chart to prevent ECharts internal errors ("getRawIndex" on undefined)
-  if (tasks.length === 0) {
-    return {
-      xAxis: { type: "time" },
-      yAxis: { type: "category", data: [] },
-      series: [],
-    };
-  }
+function formatShort(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
 
+export interface TimelineItem {
+  task: TaskData;
+  startTs: number;
+  endTs: number;
+  leftPct: number;
+  widthPct: number;
+  durationDays: number;
+  endLabel: string;
+}
+
+export function buildTimelineItems(tasks: TaskData[]): {
+  items: TimelineItem[];
+  minTs: number;
+  maxTs: number;
+  totalRange: number;
+} {
   const todayStr = (() => {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   })();
   const todayTs = toTs(todayStr);
 
-  // Sort newest first for display (inverse Y = top-down)
-  const sorted = [...tasks].sort((a, b) => b.start_date.localeCompare(a.start_date));
-
-  // Build data entries: [startTs, yIndex, endTs, progressPct, priority]
-  let minTs = Infinity;
-  let maxTs = -Infinity;
-
-  const barData: Array<{
-    name: string;
-    value: [number, number, number, number, string];
-    content: string;
-    endDate: string | null | undefined;
-  }> = [];
-
-  sorted.forEach((t, i) => {
+  // Parse all tasks
+  const parsed = tasks.map((t) => {
     const startTs = toTs(t.start_date);
     const endTs = t.end_date ? toTs(t.end_date) : todayTs;
     const effEndTs = Math.max(endTs, startTs + 86400000);
-
-    if (startTs < minTs) minTs = startTs;
-    if (effEndTs > maxTs) maxTs = effEndTs;
-
-    barData.push({
-      name: t.content,
-      value: [startTs, i, effEndTs, t.progress, t.priority],
-      content: t.content,
-      endDate: t.end_date,
-    });
+    const durationDays = Math.max(1, Math.round((effEndTs - startTs) / 86400000) + 1);
+    const endLabel = t.end_date ? formatShort(endTs) : "至今";
+    return { task: t, startTs, endTs: effEndTs, durationDays, endLabel };
   });
 
-  // 时间范围：往前两周，往后自适应（最远任务 + 3 天余量）
+  // Global time range: 2 weeks before today, extends to latest task + 3 days
+  let minTs = Math.min(...parsed.map((p) => p.startTs));
+  let maxTs = Math.max(...parsed.map((p) => p.endTs));
   const twoWeeksAgo = todayTs - 14 * 86400000;
   minTs = Math.min(minTs, twoWeeksAgo) - 86400000;
-  // 往后：至少覆盖到今天 + 3 天，再按最远任务自适应扩展
   const minForward = todayTs + 3 * 86400000;
   maxTs = Math.max(maxTs, minForward) + 86400000;
 
-  const taskNames = sorted.map((t) =>
-    t.content.length > 18 ? t.content.slice(0, 16) + "…" : t.content
-  );
+  // Guard against degenerate range (all tasks on same day)
+  if (maxTs - minTs < 7 * 86400000) {
+    const mid = (minTs + maxTs) / 2;
+    minTs = mid - 4 * 86400000;
+    maxTs = mid + 4 * 86400000;
+  }
 
-  return {
-    animation: true,
-    animationDuration: 600,
-    animationEasing: "cubicOut",
-    tooltip: {
-      trigger: "item",
-      backgroundColor: "rgba(255, 255, 255, 0.97)",
-      borderColor: "#d1d5db",
-      borderWidth: 1,
-      textStyle: { color: "#1f2937", fontSize: 13 },
-      extraCssText: "box-shadow: 0 4px 16px rgba(0,0,0,0.12); border-radius: 8px; padding: 10px 14px;",
-      formatter: (params: any) => {
-        const data = params.data;
-        if (!data?.value) return "";
-        const start = formatFull(data.value[0]);
-        const endTs = data.value[2];
-        const isOngoing = endTs >= todayTs - 86400000 && !data.endDate;
-        const end = isOngoing ? "至今" : formatFull(endTs);
-        const durationDays = Math.max(1, Math.round((endTs - data.value[0]) / 86400000) + 1);
-        const pri = PRIORITY_LABELS[data.value[4]] || data.value[4];
-        return `<div style="font-weight:600;margin-bottom:6px">${data.name}</div>
-          <div style="line-height:1.8;font-size:12px">
-            开始: ${start}<br/>
-            结束: ${end}<br/>
-            持续: ${durationDays} 天<br/>
-            优先级: ${pri}<br/>
-            进度: ${data.value[3]}%
-          </div>`;
-      },
-    },
-    legend: {
-      bottom: 0,
-      textStyle: { fontSize: 12, color: "hsl(var(--muted-foreground))" },
-      itemWidth: 12,
-      itemHeight: 12,
-      itemGap: 20,
-      data: [
-        { name: "已完成", itemStyle: { color: "#6366f1" } },
-        { name: "待完成", itemStyle: { color: "#e5e7eb" } },
-      ],
-    },
-    grid: {
-      left: 4,
-      right: 16,
-      top: 8,
-      bottom: 36,
-      containLabel: true,
-    },
-    xAxis: {
-      type: "time",
-      min: minTs,
-      max: maxTs,
-      axisLine: { lineStyle: { color: "hsl(var(--border))" } },
-      axisTick: { show: false },
-      axisLabel: {
-        fontSize: 11,
-        color: "hsl(var(--muted-foreground))",
-        formatter: (value: number) => formatMD(value),
-      },
-      splitLine: {
-        lineStyle: { color: "hsl(var(--border) / 0.3)", type: "dashed" },
-      },
-    },
-    yAxis: {
-      type: "category",
-      data: taskNames,
-      inverse: true,
-      axisLine: { show: false },
-      axisTick: { show: false },
-      axisLabel: {
-        fontSize: 12,
-        color: "hsl(var(--foreground))",
-        width: 130,
-        overflow: "truncate",
-      },
-    },
-    series: [
-      // Full duration bar (gray background)
-      {
-        name: "待完成",
-        type: "custom",
-        renderItem: (_params: any, api: any) => {
-          const yIdx = api.value(1);
-          const startCoord = api.coord([api.value(0), yIdx]);
-          const endCoord = api.coord([api.value(2), yIdx]);
-          const size = api.size([0, 1]);
-          const barH = Math.max(6, size[1] * 0.5);
-          const y = startCoord[1] - barH / 2;
-          const w = Math.max(endCoord[0] - startCoord[0], 4);
-          return {
-            type: "rect",
-            shape: { x: startCoord[0], y, width: w, height: barH },
-            style: { fill: "#e5e7eb", rx: 6, ry: 6 },
-          };
-        },
-        data: barData.map((d) => ({
-          name: d.name,
-          value: d.value,
-          content: d.content,
-          endDate: d.endDate,
-        })),
-        clip: true,
-        z: 1,
-        encode: { x: [0, 2], y: 1 },
-      },
-      // Progress overlay bar (colored)
-      {
-        name: "已完成",
-        type: "custom",
-        renderItem: (_params: any, api: any) => {
-          const yIdx = api.value(1);
-          const startCoord = api.coord([api.value(0), yIdx]);
-          const endCoord = api.coord([api.value(2), yIdx]);
-          const size = api.size([0, 1]);
-          const barH = Math.max(6, size[1] * 0.5);
-          const y = startCoord[1] - barH / 2;
-          const totalW = endCoord[0] - startCoord[0];
-          const pct = (api.value(3) as number) || 0;
-          const progW = Math.max((totalW * pct) / 100, pct > 0 ? 3 : 0);
-          const pri = (api.value(4) as string) || "medium";
-          const color = PRIORITY_COLORS[pri] || PRIORITY_COLORS.medium;
-          return {
-            type: "rect",
-            shape: {
-              x: startCoord[0],
-              y,
-              width: progW,
-              height: barH,
-            },
-            style: {
-              fill: color,
-              rx: pct >= 100 ? 6 : 0,
-              ry: pct >= 100 ? 6 : 0,
-            },
-          };
-        },
-        data: barData.map((d) => ({
-          name: d.name,
-          value: d.value,
-          content: d.content,
-          endDate: d.endDate,
-        })),
-        clip: true,
-        z: 2,
-        encode: { x: [0, 2], y: 1 },
-      },
-    ],
-  };
+  const totalRange = maxTs - minTs;
+
+  // Sort newest first (matching current behavior)
+  const sorted = [...parsed].sort((a, b) => b.startTs - a.startTs);
+
+  const items: TimelineItem[] = sorted.map(({ task, startTs, endTs, durationDays, endLabel }) => ({
+    task,
+    startTs,
+    endTs,
+    leftPct: Math.max(0, ((startTs - minTs) / totalRange) * 100),
+    widthPct: Math.max(1, Math.min(((endTs - startTs) / totalRange) * 100, 100)),
+    durationDays,
+    endLabel,
+  }));
+
+  return { items, minTs, maxTs, totalRange };
 }
 
 export function TaskChart({ tasks, loading }: TaskChartProps) {
   const safeTasks = Array.isArray(tasks) ? tasks : [];
-  const option = useMemo(() => getEChartsOption(safeTasks), [safeTasks]);
 
-  const chartHeight = safeTasks.length === 0 ? 280 : Math.max(280, Math.min(safeTasks.length * 44 + 48, 520));
+  const { items } = useMemo(() => buildTimelineItems(safeTasks), [safeTasks]);
 
   return (
     <Card className="card-hover overflow-hidden">
@@ -275,15 +153,207 @@ export function TaskChart({ tasks, loading }: TaskChartProps) {
             </div>
           </div>
         ) : (
-          <div style={{ height: chartHeight, minHeight: 280, width: "100%" }}>
-            <ReactECharts
-              option={option}
-              style={{ height: chartHeight, width: "100%" }}
-              notMerge
-              lazyUpdate
-              opts={{ renderer: "svg" }}
-            />
-          </div>
+          <>
+            {/* ===== DESKTOP LAYOUT: md+ ===== */}
+            <div className="hidden md:block">
+              {/* Column header */}
+              <div className="flex items-center gap-3 pb-2.5 mb-1 border-b border-border/60">
+                <div className="w-7 shrink-0" />
+                <span className="text-[11px] text-muted-foreground font-medium shrink-0" style={{ width: 120 }}>
+                  任务
+                </span>
+                <div className="flex-1">
+                  <span className="text-[11px] text-muted-foreground font-medium">时间线</span>
+                </div>
+                <span className="text-[11px] text-muted-foreground font-medium shrink-0 w-[104px] text-right">
+                  日期
+                </span>
+                <span className="text-[11px] text-muted-foreground font-medium shrink-0 w-9 text-right">
+                  进度
+                </span>
+              </div>
+
+              {/* Task rows */}
+              <div
+                className="overflow-y-auto"
+                style={{ maxHeight: Math.max(280, Math.min(safeTasks.length * 44 + 48, 520)) - 40 }}
+              >
+                {items.map(({ task, startTs, endTs, leftPct, widthPct, durationDays, endLabel }, idx) => {
+                  const priColor = PRIORITY_COLORS[task.priority] || PRIORITY_COLORS.medium;
+                  const priBg = PRIORITY_BG[task.priority] || PRIORITY_BG.medium;
+                  const priText = PRIORITY_TEXT[task.priority] || PRIORITY_TEXT.medium;
+
+                  return (
+                    <div
+                      key={task.id}
+                      className="flex items-center gap-3 py-2.5 border-b border-border/30 last:border-0 animate-fade-in-up"
+                      style={{ animationDelay: `${idx * 60}ms` }}
+                    >
+                      {/* Priority badge */}
+                      <div
+                        className={`flex items-center justify-center w-7 h-7 rounded-md shrink-0 ${priBg}`}
+                      >
+                        <span className={`text-[10px] font-bold ${priText}`}>
+                          {PRIORITY_LABELS[task.priority] || task.priority}
+                        </span>
+                      </div>
+
+                      {/* Task name */}
+                      <span
+                        className="text-sm text-foreground truncate shrink-0"
+                        style={{ width: 120 }}
+                        title={task.content}
+                      >
+                        {task.content}
+                      </span>
+
+                      {/* Timeline track */}
+                      <div className="flex-1 relative group" style={{ height: 24 }}>
+                        {/* Gray full-duration bar */}
+                        <div
+                          className="absolute rounded-full bg-gray-200 dark:bg-gray-700"
+                          style={{
+                            left: `${leftPct}%`,
+                            width: `${widthPct}%`,
+                            height: 10,
+                            top: "50%",
+                            transform: "translateY(-50%)",
+                            minWidth: 4,
+                          }}
+                        />
+                        {/* Colored progress overlay */}
+                        <div
+                          className="absolute rounded-full"
+                          style={{
+                            left: `${leftPct}%`,
+                            width: `${Math.max(widthPct * (task.progress / 100), task.progress > 0 ? 0.5 : 0)}%`,
+                            height: 10,
+                            top: "50%",
+                            transform: "translateY(-50%)",
+                            backgroundColor: priColor,
+                            borderRadius:
+                              task.progress >= 100 ? "9999px" : "9999px 0 0 9999px",
+                            minWidth: task.progress > 0 ? 3 : 0,
+                          }}
+                        />
+
+                        {/* Tooltip */}
+                        <div
+                          className="
+                            absolute bottom-full left-1/2 -translate-x-1/2 mb-2 z-50
+                            bg-white dark:bg-gray-900 text-foreground
+                            border border-border rounded-lg shadow-lg
+                            px-3 py-2 text-xs leading-relaxed
+                            opacity-0 pointer-events-none
+                            group-hover:opacity-100 group-hover:pointer-events-auto
+                            transition-opacity duration-200
+                            whitespace-nowrap
+                          "
+                        >
+                          <p className="font-semibold mb-1.5">{task.content}</p>
+                          <p>开始: {formatFull(startTs)}</p>
+                          <p>结束: {task.end_date ? formatFull(endTs) : "至今"}</p>
+                          <p>持续: {durationDays} 天</p>
+                          <p>优先级: {PRIORITY_LABELS[task.priority] || task.priority}</p>
+                          <p>进度: {task.progress}%</p>
+                        </div>
+                      </div>
+
+                      {/* Date range */}
+                      <span className="text-xs text-muted-foreground shrink-0 w-[104px] text-right tabular-nums">
+                        {formatShort(startTs)} → {endLabel}
+                      </span>
+
+                      {/* Progress */}
+                      <span className="text-xs font-semibold text-foreground shrink-0 w-9 text-right tabular-nums">
+                        {task.progress}%
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* ===== MOBILE LAYOUT: <md ===== */}
+            <div className="md:hidden space-y-2.5">
+              {items.map(({ task, startTs, endTs, leftPct, widthPct, durationDays, endLabel }, idx) => {
+                const priColor = PRIORITY_COLORS[task.priority] || PRIORITY_COLORS.medium;
+                const priBg = PRIORITY_BG[task.priority] || PRIORITY_BG.medium;
+                const priText = PRIORITY_TEXT[task.priority] || PRIORITY_TEXT.medium;
+                const priBarBg = PRIORITY_BAR_BG[task.priority] || PRIORITY_BAR_BG.medium;
+
+                return (
+                  <div
+                    key={task.id}
+                    className="border border-border/50 rounded-lg p-3 animate-fade-in-up"
+                    style={{ animationDelay: `${idx * 60}ms` }}
+                  >
+                    {/* Header: priority badge + task name */}
+                    <div className="flex items-center gap-2 mb-2.5">
+                      <div
+                        className={`flex items-center justify-center w-6 h-6 rounded shrink-0 ${priBg}`}
+                      >
+                        <span className={`text-[10px] font-bold ${priText}`}>
+                          {PRIORITY_LABELS[task.priority] || task.priority}
+                        </span>
+                      </div>
+                      <span className="text-sm font-medium text-foreground leading-snug flex-1 min-w-0">
+                        {task.content}
+                      </span>
+                      <span className="text-xs font-semibold text-foreground tabular-nums shrink-0">
+                        {task.progress}%
+                      </span>
+                    </div>
+
+                    {/* Full date display — the core mobile fix */}
+                    <div className="flex flex-col gap-0.5 mb-2.5 text-xs text-muted-foreground">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-muted-foreground/60 w-8 shrink-0">开始</span>
+                        <span className="text-foreground font-medium">
+                          {formatFull(startTs)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-muted-foreground/60 w-8 shrink-0">结束</span>
+                        <span className="text-foreground font-medium">
+                          {task.end_date ? formatFull(endTs) : "至今"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-muted-foreground/60 w-8 shrink-0">持续</span>
+                        <span>{durationDays} 天</span>
+                      </div>
+                    </div>
+
+                    {/* Mini timeline bar */}
+                    <div className="relative h-3 rounded-full bg-gray-200 dark:bg-gray-700 mb-2.5 overflow-hidden">
+                      <div
+                        className={`absolute inset-y-0 left-0 rounded-full opacity-25 ${priBarBg}`}
+                        style={{
+                          left: `${leftPct}%`,
+                          width: `${widthPct}%`,
+                        }}
+                      />
+                      <div
+                        className={`absolute inset-y-0 left-0 rounded-full ${priBarBg}`}
+                        style={{
+                          left: `${leftPct}%`,
+                          width: `${Math.max(widthPct * (task.progress / 100), task.progress > 0 ? 0.5 : 0)}%`,
+                        }}
+                      />
+                    </div>
+
+                    {/* Date range compact */}
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <span>{formatShort(startTs)}</span>
+                      <span className="text-muted-foreground/40">→</span>
+                      <span>{endLabel}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </CardContent>
     </Card>

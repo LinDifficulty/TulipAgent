@@ -11,6 +11,7 @@ from .llm import router as llm_router
 from .auth import router as auth_router
 from .admin import router as admin_router
 from .memory import router as memory_router
+from .shopping import router as shopping_router
 
 __all__ = [
     "chat_router",
@@ -25,4 +26,5 @@ __all__ = [
     "auth_router",
     "admin_router",
     "memory_router",
+    "shopping_router",
 ]
