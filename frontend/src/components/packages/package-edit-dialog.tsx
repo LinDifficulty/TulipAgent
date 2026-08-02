@@ -81,8 +81,8 @@ export function PackageEditDialog({ open, pkg, onClose, onUpdated }: PackageEdit
         className="absolute inset-0 bg-black/40 backdrop-blur-sm animate-fade-in"
         onClick={onClose}
       />
-      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 animate-fade-in-up">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 max-h-[85vh] overflow-y-auto animate-fade-in-up">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border sticky top-0 bg-background z-10">
           <div className="flex items-center gap-2.5">
             <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-blue-100 dark:bg-blue-900/40">
               <Pencil className="h-4 w-4 text-blue-500" />
@@ -153,7 +153,7 @@ export function PackageEditDialog({ open, pkg, onClose, onUpdated }: PackageEdit
             <p className="text-sm text-destructive font-medium">{error}</p>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2 pt-2 sticky bottom-0 bg-background pb-1">
             <Button type="button" variant="ghost" onClick={onClose}>
               取消
             </Button>

@@ -24,9 +24,8 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
   const isEdit = !!editItem;
 
   const nameRef = useRef<HTMLInputElement>(null);
-  const quantityRef = useRef<HTMLInputElement>(null);
   const notesRef = useRef<HTMLInputElement>(null);
-  const [category, setCategory] = useState("offline");
+  const [category, setCategory] = useState("online");
   const [scope, setScope] = useState("shared");
   const [sharedWith, setSharedWith] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -37,11 +36,11 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
   useEffect(() => {
     if (open) {
       if (editItem) {
-        setCategory(editItem.category || "offline");
+        setCategory(editItem.category || "online");
         setScope(editItem.scope || "shared");
         setSharedWith(editItem.shared_with || []);
       } else {
-        setCategory("offline");
+        setCategory("online");
         setScope("shared");
         setSharedWith([]);
       }
@@ -56,9 +55,6 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
       requestAnimationFrame(() => {
         if (nameRef.current) {
           nameRef.current.value = editItem?.name || "";
-        }
-        if (quantityRef.current) {
-          quantityRef.current.value = editItem?.quantity || "";
         }
         if (notesRef.current) {
           notesRef.current.value = editItem?.notes || "";
@@ -76,7 +72,6 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = nameRef.current?.value?.trim() ?? "";
-    const quantity = quantityRef.current?.value?.trim() ?? "";
     const notes = notesRef.current?.value?.trim() ?? "";
 
     if (!name) {
@@ -91,7 +86,6 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
       if (isEdit && editItem?.id) {
         const updated = await updateShoppingItem(editItem.id, {
           name,
-          quantity: quantity || undefined,
           notes: notes || undefined,
           category,
           scope,
@@ -101,7 +95,6 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
       } else {
         const created = await createShoppingItem({
           name,
-          quantity: quantity || undefined,
           notes: notes || undefined,
           category,
           scope,
@@ -126,9 +119,9 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
         onClick={handleClose}
       />
       {/* Dialog */}
-      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 animate-fade-in-up">
+      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 max-h-[85vh] overflow-y-auto animate-fade-in-up">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border sticky top-0 bg-background z-10">
           <div className="flex items-center gap-2.5">
             <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-primary/10 dark:bg-primary/20">
               <ShoppingCart className="h-4 w-4 text-primary" />
@@ -156,18 +149,6 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
               type="text"
               placeholder="例如：牛奶"
               autoFocus
-              className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 placeholder:font-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium text-foreground mb-1.5">
-              数量
-            </label>
-            <input
-              ref={quantityRef}
-              type="text"
-              placeholder="例如：2瓶"
               className="flex h-10 w-full rounded-lg border border-input bg-background px-4 py-2 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 placeholder:font-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50"
             />
           </div>
@@ -218,7 +199,7 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
             <p className="text-sm text-destructive font-medium">{error}</p>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2 pt-2 sticky bottom-0 bg-background pb-1">
             <Button type="button" variant="ghost" onClick={handleClose}>
               取消
             </Button>

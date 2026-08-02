@@ -92,7 +92,7 @@ async def create_todo(
         scope=todo_data.scope,
         shared_with=shared_with_to_json(todo_data.shared_with) if todo_data.scope == "shared" else None,
         created_by=str(account.id),
-        group_id=account.group_id if todo_data.scope == "shared" else None,
+        group_id=account.group_id if (todo_data.scope == "shared" and not todo_data.shared_with) else None,
     )
     db.add(todo)
     await db.commit()
@@ -165,7 +165,7 @@ async def update_todo(
             todo.completed_at = None
     if todo_data.scope is not None:
         todo.scope = todo_data.scope
-        todo.group_id = account.group_id if todo_data.scope == "shared" else None
+        todo.group_id = account.group_id if (todo_data.scope == "shared" and not todo_data.shared_with) else None
     if todo_data.shared_with is not None:
         todo.shared_with = shared_with_to_json(todo_data.shared_with) if todo_data.scope == "shared" else None
 

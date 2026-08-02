@@ -151,6 +151,13 @@ async def init_db():
                 )
             except Exception:
                 logger.debug(f"Column scope already exists on {table}, skipping")
+        # 自动迁移：给 anniversaries 表添加 calendar_type 列（公历/农历）
+        try:
+            await conn.execute(
+                text("ALTER TABLE anniversaries ADD COLUMN calendar_type VARCHAR(10) DEFAULT 'solar' NOT NULL")
+            )
+        except Exception:
+            logger.debug("Column calendar_type already exists on anniversaries, skipping")
 
 
 async def close_db():

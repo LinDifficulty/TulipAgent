@@ -256,7 +256,7 @@ export function TaskDialog({ open, onClose, onCreated, onUpdated, editTask }: Ta
             <p className="text-sm text-destructive font-medium">{error}</p>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2 pt-2 sticky bottom-0 bg-background pb-1">
             <Button type="button" variant="ghost" onClick={handleClose}>
               取消
             </Button>

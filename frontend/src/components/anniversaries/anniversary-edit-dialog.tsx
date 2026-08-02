@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { DatePicker } from "@/components/ui/date-time-picker";
 import { X, Gift, CalendarDays } from "lucide-react";
 import { updateAnniversary, AnniversaryData } from "@/lib/api";
+import { toLunarDateString } from "@/lib/lunar-utils";
 import { ShareSelector } from "@/components/ui/share-selector";
 
 interface AnniversaryEditDialogProps {
@@ -26,6 +27,7 @@ export function AnniversaryEditDialog({
   const [anniversaryDate, setAnniversaryDate] = useState("");
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [repeatRule, setRepeatRule] = useState("yearly");
+  const [calendarType, setCalendarType] = useState<"solar" | "lunar">("solar");
   const [scope, setScope] = useState("shared");
   const [sharedWith, setSharedWith] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -38,6 +40,7 @@ export function AnniversaryEditDialog({
       descRef.current && (descRef.current.value = anniversary.description || "");
       setAnniversaryDate(anniversary.date);
       setRepeatRule(anniversary.repeat_rule || "yearly");
+      setCalendarType((anniversary.calendar_type === "lunar" ? "lunar" : "solar"));
       setScope(anniversary.scope || "shared");
       setSharedWith(anniversary.shared_with || []);
       setError("");
@@ -75,6 +78,7 @@ export function AnniversaryEditDialog({
         description: description || undefined,
         date: anniversaryDate,
         repeat_rule: repeatRule,
+        calendar_type: calendarType,
         scope,
         shared_with: scope === "shared" ? sharedWith : undefined,
       };
@@ -91,6 +95,7 @@ export function AnniversaryEditDialog({
 
   const REPEAT_OPTIONS = [
     { value: "yearly", label: "每年" },
+    { value: "monthly", label: "每月" },
     { value: "none", label: "不重复" },
   ];
 
@@ -100,9 +105,9 @@ export function AnniversaryEditDialog({
         className="absolute inset-0 bg-black/40 backdrop-blur-sm animate-fade-in"
         onClick={handleClose}
       />
-      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 animate-fade-in-up">
+      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 max-h-[85vh] overflow-y-auto animate-fade-in-up">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border sticky top-0 bg-background z-10">
           <div className="flex items-center gap-2.5">
             <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-rose-100 dark:bg-rose-900/30">
               <Gift className="h-4 w-4 text-rose-500" />
@@ -155,8 +160,21 @@ export function AnniversaryEditDialog({
             >
               <CalendarDays className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
               <span className={anniversaryDate ? "text-foreground" : "text-muted-foreground/50"}>
-                {anniversaryDate || "点击选择"}
+                {anniversaryDate
+                  ? calendarType === "lunar"
+                    ? toLunarDateString(anniversaryDate)
+                    : anniversaryDate
+                  : "点击选择"}
               </span>
+              {anniversaryDate && (
+                <span className={`shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                  calendarType === "lunar"
+                    ? "bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400"
+                    : "bg-blue-100 text-blue-600 dark:bg-blue-900/30 dark:text-blue-400"
+                }`}>
+                  {calendarType === "lunar" ? "农历" : "公历"}
+                </span>
+              )}
             </button>
           </div>
 
@@ -193,7 +211,7 @@ export function AnniversaryEditDialog({
             <p className="text-sm text-destructive font-medium">{error}</p>
           )}
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex justify-end gap-2 pt-2 sticky bottom-0 bg-background pb-1">
             <Button type="button" variant="ghost" onClick={handleClose}>
               取消
             </Button>
@@ -214,6 +232,9 @@ export function AnniversaryEditDialog({
         onClose={() => setDatePickerOpen(false)}
         onConfirm={(val) => setAnniversaryDate(val)}
         defaultValue={anniversaryDate}
+        showCalendarToggle
+        calendarType={calendarType}
+        onCalendarTypeChange={setCalendarType}
       />
     </>
   );

@@ -24,7 +24,8 @@ class AnniversaryCreate(BaseModel):
     title: str
     description: Optional[str] = None
     date: str  # YYYY-MM-DD
-    repeat_rule: str = "yearly"
+    repeat_rule: str = "yearly"  # yearly/monthly/none
+    calendar_type: str = "solar"  # solar=公历, lunar=农历
     scope: str = "shared"  # personal/shared
     shared_with: Optional[list[str]] = None
 
@@ -35,6 +36,7 @@ class AnniversaryUpdate(BaseModel):
     description: Optional[str] = None
     date: Optional[str] = None
     repeat_rule: Optional[str] = None
+    calendar_type: Optional[str] = None
     scope: Optional[str] = None
     shared_with: Optional[list[str]] = None
 
@@ -46,6 +48,7 @@ class AnniversaryResponse(BaseModel):
     description: Optional[str]
     date: date
     repeat_rule: str
+    calendar_type: str
     scope: str
     shared_with: Optional[list[str]] = None
     created_by: str
@@ -61,6 +64,7 @@ class AnniversaryResponse(BaseModel):
             description=item.description,
             date=item.date,
             repeat_rule=item.repeat_rule,
+            calendar_type=item.calendar_type,
             scope=item.scope,
             shared_with=shared_with_from_json(item.shared_with),
             created_by=item.created_by,
@@ -79,10 +83,11 @@ async def create_anniversary(
         description=data.description,
         date=datetime.strptime(data.date, "%Y-%m-%d").date(),
         repeat_rule=data.repeat_rule,
+        calendar_type=data.calendar_type,
         scope=data.scope,
         shared_with=shared_with_to_json(data.shared_with) if data.scope == "shared" else None,
         created_by=str(account.id),
-        group_id=account.group_id if data.scope == "shared" else None,
+        group_id=account.group_id if (data.scope == "shared" and not data.shared_with) else None,
     )
     db.add(anniversary)
     await db.commit()
@@ -147,9 +152,11 @@ async def update_anniversary(
         anniversary.date = datetime.strptime(data.date, "%Y-%m-%d").date()
     if data.repeat_rule is not None:
         anniversary.repeat_rule = data.repeat_rule
+    if data.calendar_type is not None:
+        anniversary.calendar_type = data.calendar_type
     if data.scope is not None:
         anniversary.scope = data.scope
-        anniversary.group_id = account.group_id if data.scope == "shared" else None
+        anniversary.group_id = account.group_id if (data.scope == "shared" and not data.shared_with) else None
     if data.shared_with is not None:
         anniversary.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
 

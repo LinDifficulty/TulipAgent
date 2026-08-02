@@ -88,9 +88,9 @@ export function ConfirmDialog({
       />
 
       {/* Dialog card */}
-      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-sm mx-4 animate-fade-in-up">
+      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-sm mx-4 max-h-[85vh] overflow-y-auto animate-fade-in-up">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border sticky top-0 bg-background z-10">
           <div className="flex items-center gap-2.5">
             <div
               className={cn(
@@ -119,7 +119,7 @@ export function ConfirmDialog({
         </div>
 
         {/* Footer */}
-        <div className="flex justify-end gap-2 px-5 py-3 border-t border-border">
+        <div className="flex justify-end gap-2 px-5 py-3 border-t border-border sticky bottom-0 bg-background">
           <Button
             type="button"
             variant="ghost"

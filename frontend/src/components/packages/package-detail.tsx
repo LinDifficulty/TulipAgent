@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { X, RefreshCw, Package } from "lucide-react";
 import { getPackageDetail, refreshPackage, PackageDetailData, PackageData } from "@/lib/api";
 import { getStatusConfig, StatusBadge } from "./package-status";
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 interface PackageDetailProps {
   packageId: number | null;
@@ -124,6 +125,15 @@ export function PackageDetail({ packageId, onClose, onUpdate }: PackageDetailPro
                   </p>
                 )}
               </div>
+
+              {/* 共享信息 */}
+              <ShareInfoSection
+                scope={detail.scope}
+                sharedWith={detail.shared_with}
+                createdBy={detail.created_by}
+                createdAt={detail.created_at}
+                updatedAt={detail.updated_at || undefined}
+              />
 
               {/* 物流轨迹 */}
               <div>

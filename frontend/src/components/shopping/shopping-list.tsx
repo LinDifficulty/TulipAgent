@@ -4,12 +4,13 @@ import { useState, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Trash2, Plus, ShoppingCart, Pencil, ShoppingBag, Store, Globe, X } from "lucide-react";
+import { Trash2, Plus, ShoppingCart, Pencil, ShoppingBag, Store, Globe, X, ChevronDown } from "lucide-react";
 import { getShoppingItems, deleteShoppingItem, toggleShoppingItemPurchased, ShoppingItemData } from "@/lib/api";
 import { useAuth } from "@/contexts/auth-context";
 import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
 import { ShoppingDialog } from "./shopping-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 type CategoryTab = "online" | "offline";
 
@@ -22,12 +23,13 @@ export function ShoppingList() {
   const { account } = useAuth();
   const [items, setItems] = useState<ShoppingItemData[]>([]);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<CategoryTab>("offline");
+  const [activeTab, setActiveTab] = useState<CategoryTab>("online");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<ShoppingItemData | null>(null);
   const [togglingIds, setTogglingIds] = useState<Set<number>>(new Set());
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [detailItem, setDetailItem] = useState<ShoppingItemData | null>(null);
+  const [showPurchased, setShowPurchased] = useState(false);
 
   const loadItems = useCallback(async () => {
     try {
@@ -208,11 +210,6 @@ export function ShoppingList() {
                           {item.name}
                         </p>
                         <div className="flex items-center gap-2 flex-wrap mt-1">
-                          {item.quantity && (
-                            <span className="text-[10px] text-muted-foreground">
-                              {item.quantity}
-                            </span>
-                          )}
                           {item.notes && (
                             <span className="text-[10px] text-muted-foreground/60 truncate max-w-[120px]">
                               {item.notes}
@@ -222,12 +219,12 @@ export function ShoppingList() {
                             className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
                               item.scope === "personal"
                                 ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                                : item.created_by === String(account?.id)
-                                ? "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                                : "bg-teal-100 text-teal-600 border-teal-300 dark:bg-teal-900/30 dark:text-teal-400 dark:border-teal-700"
+                                : (item.shared_with && item.shared_with.length > 0)
+                                ? "bg-emerald-100 text-emerald-600 border-emerald-300 dark:bg-emerald-900/30 dark:text-emerald-400 dark:border-emerald-700"
+                                : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
                             }`}
                           >
-                            {item.scope === "personal" ? "个人" : item.created_by === String(account?.id) ? "共享" : "组内共享"}
+                            {item.scope === "personal" ? "个人" : (item.shared_with && item.shared_with.length > 0) ? "指定共享" : "组内共享"}
                           </span>
                         </div>
                       </div>
@@ -254,57 +251,63 @@ export function ShoppingList() {
                 </div>
               )}
 
-              {/* 已购买项 */}
+              {/* 已购买项 - 可折叠 */}
               {purchasedItems.length > 0 && (
                 <div className="space-y-1.5">
-                  <p className="text-[11px] font-medium text-muted-foreground/60 px-1 pt-1">
-                    已购买
-                  </p>
-                  {purchasedItems.map((item, i) => (
-                    <div
-                      key={item.id}
-                      className="group flex items-center gap-3 p-3 rounded-lg border border-border/30 bg-muted/20 transition-all duration-200 animate-fade-in-up opacity-70 hover:opacity-100 cursor-pointer"
-                      style={{ animationDelay: `${i * 40}ms` }}
-                      onClick={() => setDetailItem(item)}
-                    >
-                      {/* 已购买勾选标记 */}
-                      <button
-                        onClick={(e) => { e.stopPropagation(); item.id && handleTogglePurchased(item.id); }}
-                        disabled={togglingIds.has(item.id!)}
-                        className={`shrink-0 p-2 -m-2 min-w-[44px] min-h-[44px] flex items-center justify-center ${
-                          togglingIds.has(item.id!) ? "opacity-50" : ""
-                        }`}
-                        aria-label="取消购买标记"
-                      >
-                        <div className="h-5 w-5 rounded-full border-2 border-emerald-400 bg-emerald-400 flex items-center justify-center transition-all duration-200 group-hover:scale-110">
-                          <svg className="h-3 w-3 text-white" viewBox="0 0 20 20" fill="currentColor">
-                            <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
-                          </svg>
+                  <button
+                    onClick={() => setShowPurchased((prev) => !prev)}
+                    className="flex items-center gap-2 w-full text-[11px] font-medium text-muted-foreground/60 px-1 py-1.5 rounded-md hover:bg-muted/40 hover:text-muted-foreground transition-colors duration-200"
+                  >
+                    <span>已购买 ({purchasedItems.length})</span>
+                    <ChevronDown
+                      className={`h-3 w-3 ml-auto transition-transform duration-200 ${
+                        showPurchased ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
+                  {showPurchased && (
+                    <div className="space-y-1">
+                      {purchasedItems.map((item, i) => (
+                        <div
+                          key={item.id}
+                          className="group flex items-center gap-3 p-3 rounded-lg border border-border/30 bg-muted/20 transition-all duration-200 animate-fade-in-up opacity-70 hover:opacity-100 cursor-pointer"
+                          style={{ animationDelay: `${i * 40}ms` }}
+                          onClick={() => setDetailItem(item)}
+                        >
+                          {/* 已购买勾选标记 */}
+                          <button
+                            onClick={(e) => { e.stopPropagation(); item.id && handleTogglePurchased(item.id); }}
+                            disabled={togglingIds.has(item.id!)}
+                            className={`shrink-0 p-2 -m-2 min-w-[44px] min-h-[44px] flex items-center justify-center ${
+                              togglingIds.has(item.id!) ? "opacity-50" : ""
+                            }`}
+                            aria-label="取消购买标记"
+                          >
+                            <div className="h-5 w-5 rounded-full border-2 border-emerald-400 bg-emerald-400 flex items-center justify-center transition-all duration-200 group-hover:scale-110">
+                              <svg className="h-3 w-3 text-white" viewBox="0 0 20 20" fill="currentColor">
+                                <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
+                              </svg>
+                            </div>
+                          </button>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-[13px] text-muted-foreground line-through truncate text-render-optimized">
+                              {item.name}
+                            </p>
+                            <div className="flex items-center gap-2 flex-wrap mt-1" />
+                          </div>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="shrink-0 h-7 w-7 rounded-lg opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-all duration-200 hover:bg-destructive/10 hover:text-destructive"
+                            onClick={(e) => { e.stopPropagation(); item.id && handleDelete(item.id); }}
+                            aria-label="删除购物项"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
                         </div>
-                      </button>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-[13px] text-muted-foreground line-through truncate text-render-optimized">
-                          {item.name}
-                        </p>
-                        <div className="flex items-center gap-2 flex-wrap mt-1">
-                          {item.quantity && (
-                            <span className="text-[10px] text-muted-foreground/50">
-                              {item.quantity}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="shrink-0 h-7 w-7 rounded-lg opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-all duration-200 hover:bg-destructive/10 hover:text-destructive"
-                        onClick={(e) => { e.stopPropagation(); item.id && handleDelete(item.id); }}
-                        aria-label="删除购物项"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      ))}
                     </div>
-                  ))}
+                  )}
                 </div>
               )}
             </div>
@@ -359,42 +362,58 @@ export function ShoppingList() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3">
-              <p className={`text-sm font-medium ${detailItem.purchased ? "text-muted-foreground line-through" : "text-foreground"}`}>
-                {detailItem.name}
-              </p>
-              {detailItem.quantity && (
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <span className="text-muted-foreground/50 w-14 shrink-0">数量</span>
-                  <span className="text-foreground font-medium">{detailItem.quantity}</span>
+            <div className="p-5 space-y-4">
+              {/* 名称 */}
+              <div>
+                <p className={`text-sm font-semibold ${detailItem.purchased ? "text-muted-foreground line-through" : "text-foreground"}`}>
+                  {detailItem.name}
+                </p>
+              </div>
+
+              {/* 备注 */}
+              {detailItem.notes && (
+                <div className="pt-1">
+                  <p className="text-[11px] text-muted-foreground/60 mb-1">备注</p>
+                  <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
+                    {detailItem.notes}
+                  </p>
                 </div>
               )}
-              {detailItem.notes && (
-                <p className="text-sm text-muted-foreground leading-relaxed whitespace-pre-wrap">
-                  {detailItem.notes}
-                </p>
-              )}
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
-                  detailItem.category === "online"
-                    ? "bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300"
-                    : "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
-                }`}>
-                  {detailItem.category === "online" ? "网购" : "线下"}
-                </span>
-                {detailItem.purchased && (
-                  <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
-                    已购买
+
+              {/* 基本信息 */}
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground/60 w-14 shrink-0">分类</span>
+                  <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                    detailItem.category === "online"
+                      ? "bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300"
+                      : "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                  }`}>
+                    {detailItem.category === "online" ? "🛒 网购" : "🏪 线下"}
                   </span>
-                )}
-                <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
-                  detailItem.scope === "personal"
-                    ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                    : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                }`}>
-                  {detailItem.scope === "personal" ? "个人" : "共享"}
-                </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground/60 w-14 shrink-0">状态</span>
+                  {detailItem.purchased ? (
+                    <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                      已购买
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
+                      待购买
+                    </span>
+                  )}
+                </div>
               </div>
+
+              {/* 共享信息 */}
+              <ShareInfoSection
+                scope={detailItem.scope}
+                sharedWith={detailItem.shared_with}
+                createdBy={detailItem.created_by}
+                createdAt={detailItem.created_at}
+                updatedAt={detailItem.updated_at || undefined}
+              />
             </div>
             <div className="flex justify-end px-5 py-3 border-t border-border">
               <Button variant="ghost" onClick={() => setDetailItem(null)}>关闭</Button>

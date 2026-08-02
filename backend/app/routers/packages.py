@@ -193,7 +193,7 @@ async def create_package(
         scope=pkg_data.scope,
         shared_with=shared_with_to_json(pkg_data.shared_with) if pkg_data.scope == "shared" else None,
         created_by=str(account.id),
-        group_id=account.group_id if pkg_data.scope == "shared" else None,
+        group_id=account.group_id if (pkg_data.scope == "shared" and not pkg_data.shared_with) else None,
     )
     db.add(package)
     await db.commit()
@@ -290,7 +290,7 @@ async def update_package(
         package.phone = pkg_data.phone or None
     if pkg_data.scope is not None:
         package.scope = pkg_data.scope
-        package.group_id = account.group_id if pkg_data.scope == "shared" else None
+        package.group_id = account.group_id if (pkg_data.scope == "shared" and not pkg_data.shared_with) else None
     if pkg_data.shared_with is not None:
         package.shared_with = shared_with_to_json(pkg_data.shared_with) if pkg_data.scope == "shared" else None
 

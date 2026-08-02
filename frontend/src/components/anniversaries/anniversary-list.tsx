@@ -9,23 +9,11 @@ import { getAnniversaries, deleteAnniversary, AnniversaryData } from "@/lib/api"
 import { useAuth } from "@/contexts/auth-context";
 import { formatDate } from "@/lib/utils";
 import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
+import { daysUntilAnniversary, toLunarDateString, getRepeatLabel, getCalendarTypeLabel } from "@/lib/lunar-utils";
 import { AnniversaryDialog } from "./anniversary-dialog";
 import { AnniversaryEditDialog } from "./anniversary-edit-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-
-function daysUntilAnniversary(dateStr: string): { days: number; label: string } {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const d = new Date(dateStr);
-  const thisYear = new Date(today.getFullYear(), d.getMonth(), d.getDate());
-  let next = thisYear;
-  if (thisYear < today) {
-    next = new Date(today.getFullYear() + 1, d.getMonth(), d.getDate());
-  }
-  const diff = Math.ceil((next.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-  if (diff === 0) return { days: 0, label: "就是今天！" };
-  return { days: diff, label: `还有 ${diff} 天` };
-}
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 export function AnniversaryList() {
   const { account, isAdmin } = useAuth();
@@ -76,8 +64,8 @@ export function AnniversaryList() {
   const handleCreated = (anniversary: AnniversaryData) => {
     setAnniversaries((prev) =>
       [...prev, anniversary].sort((a, b) => {
-        const da = daysUntilAnniversary(a.date).days;
-        const db = daysUntilAnniversary(b.date).days;
+        const da = daysUntilAnniversary(a.date, a.calendar_type, a.repeat_rule).days;
+        const db = daysUntilAnniversary(b.date, b.calendar_type, b.repeat_rule).days;
         return da - db;
       })
     );
@@ -92,8 +80,8 @@ export function AnniversaryList() {
   const handleUpdated = (updated: AnniversaryData) => {
     setAnniversaries((prev) =>
       prev.map((a) => (a.id === updated.id ? updated : a)).sort((a, b) => {
-        const da = daysUntilAnniversary(a.date).days;
-        const db = daysUntilAnniversary(b.date).days;
+        const da = daysUntilAnniversary(a.date, a.calendar_type, a.repeat_rule).days;
+        const db = daysUntilAnniversary(b.date, b.calendar_type, b.repeat_rule).days;
         return da - db;
       })
     );
@@ -141,7 +129,9 @@ export function AnniversaryList() {
           ) : (
             <div className="space-y-2">
               {anniversaries.map((item, i) => {
-                const { days, label } = daysUntilAnniversary(item.date);
+                const { days, label } = daysUntilAnniversary(item.date, item.calendar_type, item.repeat_rule);
+                const isLunar = item.calendar_type === "lunar";
+                const displayDate = isLunar ? toLunarDateString(item.date) : formatDate(item.date);
                 return (
                   <div
                     key={item.id}
@@ -154,20 +144,23 @@ export function AnniversaryList() {
                         {item.title}
                       </h4>
                       <p className="text-[11px] text-muted-foreground mt-1 tabular-nums">
-                        {formatDate(item.date)}
-                        {item.repeat_rule === "yearly" && (
-                          <span className="ml-2 text-rose-400">每年</span>
+                        {displayDate}
+                        {item.repeat_rule && item.repeat_rule !== "none" && (
+                          <span className="ml-2 text-rose-400">{getRepeatLabel(item.repeat_rule)}</span>
+                        )}
+                        {isLunar && (
+                          <span className="ml-1 text-amber-500">农历</span>
                         )}
                         <span
                           className={`inline-flex items-center ml-2 text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
                             item.scope === "personal"
                               ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                              : item.created_by === String(account?.id)
-                              ? "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                              : "bg-teal-100 text-teal-600 border-teal-300 dark:bg-teal-900/30 dark:text-teal-400 dark:border-teal-700"
+                              : (item.shared_with && item.shared_with.length > 0)
+                              ? "bg-emerald-100 text-emerald-600 border-emerald-300 dark:bg-emerald-900/30 dark:text-emerald-400 dark:border-emerald-700"
+                              : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
                           }`}
                         >
-                          {item.scope === "personal" ? "个人" : item.created_by === String(account?.id) ? "共享" : "组内共享"}
+                          {item.scope === "personal" ? "个人" : (item.shared_with && item.shared_with.length > 0) ? "指定共享" : "组内共享"}
                         </span>
                       </p>
                       <p className={`text-[12px] mt-1.5 font-medium ${days === 0 ? "text-rose-500" : days <= 7 ? "text-amber-500" : "text-muted-foreground"}`}>
@@ -245,39 +238,68 @@ export function AnniversaryList() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3">
-              <p className="text-sm font-medium text-foreground">{detailAnniversary.title}</p>
+            <div className="p-5 space-y-4">
+              {/* 标题 */}
+              <div>
+                <p className="text-sm font-semibold text-foreground">{detailAnniversary.title}</p>
+              </div>
+
+              {/* 描述 */}
               {detailAnniversary.description && (
-                <p className="text-sm text-muted-foreground leading-relaxed whitespace-pre-wrap">
-                  {detailAnniversary.description}
-                </p>
+                <div className="pt-1">
+                  <p className="text-[11px] text-muted-foreground/60 mb-1">描述</p>
+                  <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
+                    {detailAnniversary.description}
+                  </p>
+                </div>
               )}
-              <div className="space-y-1.5 text-xs text-muted-foreground">
+
+              {/* 基本信息 */}
+              <div className="space-y-2 text-xs">
                 <div className="flex items-center gap-2">
-                  <span className="text-muted-foreground/50 w-14 shrink-0">日期</span>
-                  <span className="text-foreground font-medium">{formatDate(detailAnniversary.date)}</span>
+                  <span className="text-muted-foreground/60 w-14 shrink-0">日期</span>
+                  <span className="text-foreground font-medium">
+                    {detailAnniversary.calendar_type === "lunar"
+                      ? toLunarDateString(detailAnniversary.date)
+                      : formatDate(detailAnniversary.date)}
+                  </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="text-muted-foreground/50 w-14 shrink-0">倒计时</span>
-                  <span className={`font-medium ${daysUntilAnniversary(detailAnniversary.date).days === 0 ? "text-rose-500" : daysUntilAnniversary(detailAnniversary.date).days <= 7 ? "text-amber-500" : "text-foreground"}`}>
-                    {daysUntilAnniversary(detailAnniversary.date).label}
+                  <span className="text-muted-foreground/60 w-14 shrink-0">倒计时</span>
+                  <span className={`font-medium ${daysUntilAnniversary(detailAnniversary.date, detailAnniversary.calendar_type, detailAnniversary.repeat_rule).days === 0 ? "text-rose-500" : daysUntilAnniversary(detailAnniversary.date, detailAnniversary.calendar_type, detailAnniversary.repeat_rule).days <= 7 ? "text-amber-500" : "text-foreground"}`}>
+                    {daysUntilAnniversary(detailAnniversary.date, detailAnniversary.calendar_type, detailAnniversary.repeat_rule).label}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground/60 w-14 shrink-0">重复</span>
+                  <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                    detailAnniversary.repeat_rule === "yearly"
+                      ? "bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300"
+                      : detailAnniversary.repeat_rule === "monthly"
+                      ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                      : "bg-slate-100 text-slate-600 dark:bg-slate-800/40 dark:text-slate-400"
+                  }`}>
+                    {getRepeatLabel(detailAnniversary.repeat_rule || "yearly") + "提醒"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground/60 w-14 shrink-0">日历</span>
+                  <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                    detailAnniversary.calendar_type === "lunar"
+                      ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                      : "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300"
+                  }`}>
+                    {getCalendarTypeLabel(detailAnniversary.calendar_type || "solar")}
                   </span>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {detailAnniversary.repeat_rule === "yearly" && (
-                  <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300">
-                    每年
-                  </span>
-                )}
-                <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
-                  detailAnniversary.scope === "personal"
-                    ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                    : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                }`}>
-                  {detailAnniversary.scope === "personal" ? "个人" : "共享"}
-                </span>
-              </div>
+
+              {/* 共享信息 */}
+              <ShareInfoSection
+                scope={detailAnniversary.scope}
+                sharedWith={detailAnniversary.shared_with}
+                createdBy={detailAnniversary.created_by}
+              />
             </div>
             <div className="flex justify-end px-5 py-3 border-t border-border">
               <Button variant="ghost" onClick={() => setDetailAnniversary(null)}>关闭</Button>

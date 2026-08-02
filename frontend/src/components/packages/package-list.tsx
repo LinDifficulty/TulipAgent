@@ -187,12 +187,12 @@ export function PackageList() {
                         className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full whitespace-nowrap border ${
                           pkg.scope === "personal"
                             ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                            : pkg.created_by === String(account?.id)
-                            ? "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                            : "bg-teal-100 text-teal-600 border-teal-300 dark:bg-teal-900/30 dark:text-teal-400 dark:border-teal-700"
+                            : (pkg.shared_with && pkg.shared_with.length > 0)
+                            ? "bg-emerald-100 text-emerald-600 border-emerald-300 dark:bg-emerald-900/30 dark:text-emerald-400 dark:border-emerald-700"
+                            : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
                         }`}
                       >
-                        {pkg.scope === "personal" ? "个人" : pkg.created_by === String(account?.id) ? "共享" : "组内共享"}
+                        {pkg.scope === "personal" ? "个人" : (pkg.shared_with && pkg.shared_with.length > 0) ? "指定共享" : "组内共享"}
                       </span>
                       {pkg.carrier_name && (
                         <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full whitespace-nowrap bg-slate-100 text-slate-600 border border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600">

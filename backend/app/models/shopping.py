@@ -12,7 +12,6 @@ class ShoppingItem(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    quantity: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # 分类：online=网购, offline=线下
     category: Mapped[str] = mapped_column(String(20), nullable=False, default="offline")

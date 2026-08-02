@@ -10,6 +10,7 @@ import { formatDateTime, formatDate } from "@/lib/utils";
 import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
 import { EventDialog } from "./event-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 export function EventList() {
   const [events, setEvents] = useState<EventData[]>([]);
@@ -208,25 +209,43 @@ export function EventList() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3">
-              <p className="text-sm font-medium text-foreground">{detailEvent.title}</p>
+            <div className="p-5 space-y-4">
+              {/* 标题 */}
+              <div>
+                <p className="text-sm font-semibold text-foreground">{detailEvent.title}</p>
+              </div>
+
+              {/* 描述 */}
               {detailEvent.description && (
-                <p className="text-sm text-muted-foreground leading-relaxed whitespace-pre-wrap">
-                  {detailEvent.description}
-                </p>
+                <div className="pt-1">
+                  <p className="text-[11px] text-muted-foreground/60 mb-1">描述</p>
+                  <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
+                    {detailEvent.description}
+                  </p>
+                </div>
               )}
-              <div className="space-y-1.5 text-xs text-muted-foreground">
+
+              {/* 基本信息 */}
+              <div className="space-y-2 text-xs">
                 <div className="flex items-center gap-2">
-                  <span className="text-muted-foreground/50 w-14 shrink-0">开始</span>
+                  <span className="text-muted-foreground/60 w-14 shrink-0">开始</span>
                   <span className="text-foreground font-medium">{formatDateTime(detailEvent.start_time)}</span>
                 </div>
                 {detailEvent.end_time && (
                   <div className="flex items-center gap-2">
-                    <span className="text-muted-foreground/50 w-14 shrink-0">结束</span>
+                    <span className="text-muted-foreground/60 w-14 shrink-0">结束</span>
                     <span className="text-foreground font-medium">{formatDateTime(detailEvent.end_time)}</span>
                   </div>
                 )}
+                {detailEvent.remind_before && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-muted-foreground/60 w-14 shrink-0">提醒</span>
+                    <span className="text-foreground/80">提前 {detailEvent.remind_before} 分钟</span>
+                  </div>
+                )}
               </div>
+
+              {/* 标签 */}
               <div className="flex flex-wrap items-center gap-1.5">
                 {detailEvent.all_day && (
                   <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300">
@@ -238,14 +257,14 @@ export function EventList() {
                     {detailEvent.repeat_rule === "daily" ? "每天" : detailEvent.repeat_rule === "weekly" ? "每周" : detailEvent.repeat_rule === "monthly" ? "每月" : detailEvent.repeat_rule === "yearly" ? "每年" : detailEvent.repeat_rule}
                   </span>
                 )}
-                <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
-                  detailEvent.scope === "personal"
-                    ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                    : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                }`}>
-                  {detailEvent.scope === "personal" ? "个人" : "共享"}
-                </span>
               </div>
+
+              {/* 共享信息 */}
+              <ShareInfoSection
+                scope={detailEvent.scope}
+                sharedWith={detailEvent.shared_with}
+                createdBy={detailEvent.created_by}
+              />
             </div>
             <div className="flex justify-end px-5 py-3 border-t border-border">
               <Button variant="ghost" onClick={() => setDetailEvent(null)}>关闭</Button>

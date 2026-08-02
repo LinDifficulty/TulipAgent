@@ -23,7 +23,6 @@ router = APIRouter(prefix="/api/shopping", tags=["shopping"])
 
 class ShoppingItemCreate(BaseModel):
     name: str
-    quantity: Optional[str] = None
     notes: Optional[str] = None
     category: str = "offline"  # online=网购, offline=线下
     scope: str = "shared"      # personal/shared
@@ -46,7 +45,6 @@ class ShoppingItemCreate(BaseModel):
 
 class ShoppingItemUpdate(BaseModel):
     name: Optional[str] = None
-    quantity: Optional[str] = None
     notes: Optional[str] = None
     category: Optional[str] = None
     purchased: Optional[bool] = None
@@ -71,7 +69,6 @@ class ShoppingItemUpdate(BaseModel):
 class ShoppingItemResponse(BaseModel):
     id: int
     name: str
-    quantity: Optional[str]
     notes: Optional[str]
     category: str
     purchased: bool
@@ -90,7 +87,6 @@ class ShoppingItemResponse(BaseModel):
         return cls(
             id=item.id,
             name=item.name,
-            quantity=item.quantity,
             notes=item.notes,
             category=item.category,
             purchased=item.purchased,
@@ -123,13 +119,12 @@ async def create_item(
     """创建购物清单项"""
     item = ShoppingItem(
         name=data.name,
-        quantity=data.quantity,
         notes=data.notes,
         category=data.category,
         scope=data.scope,
         shared_with=shared_with_to_json(data.shared_with) if data.scope == "shared" else None,
         created_by=str(account.id),
-        group_id=account.group_id if data.scope == "shared" else None,
+        group_id=account.group_id if (data.scope == "shared" and not data.shared_with) else None,
     )
     db.add(item)
     await db.commit()
@@ -193,8 +188,6 @@ async def update_item(
 
     if data.name is not None:
         item.name = data.name
-    if data.quantity is not None:
-        item.quantity = data.quantity
     if data.notes is not None:
         item.notes = data.notes
     if data.category is not None:
@@ -203,7 +196,7 @@ async def update_item(
         item.purchased = data.purchased
     if data.scope is not None:
         item.scope = data.scope
-        item.group_id = account.group_id if data.scope == "shared" else None
+        item.group_id = account.group_id if (data.scope == "shared" and not data.shared_with) else None
     if data.shared_with is not None:
         item.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
 

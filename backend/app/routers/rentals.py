@@ -277,7 +277,7 @@ async def create_meter_reading(
         scope=data.scope,
         shared_with=shared_with_to_json(data.shared_with) if data.scope == "shared" else None,
         created_by=str(account.id),
-        group_id=account.group_id if data.scope == "shared" else None,
+        group_id=account.group_id if (data.scope == "shared" and not data.shared_with) else None,
     )
     db.add(reading)
     await db.commit()
@@ -365,7 +365,7 @@ async def update_meter_reading(
         reading.notes = data.notes
     if data.scope is not None:
         reading.scope = data.scope
-        reading.group_id = account.group_id if data.scope == "shared" else None
+        reading.group_id = account.group_id if (data.scope == "shared" and not data.shared_with) else None
     if data.shared_with is not None:
         reading.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
 

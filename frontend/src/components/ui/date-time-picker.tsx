@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, ChevronUp, ChevronDown } from "lucide-react";
+import { Lunar, Solar } from "lunar-javascript";
 
 // ─── 工具函数 ───────────────────────────────────────────────────────────────
 
@@ -26,8 +27,30 @@ function getWeekday(year: number, month: number, day: number): number {
   return new Date(year, month - 1, day).getDay();
 }
 
+/** 获取农历月份的天数 */
+function getLunarMonthDays(year: number, month: number): number {
+  for (let d = 30; d >= 29; d--) {
+    try {
+      Lunar.fromYmd(year, month, d);
+      return d;
+    } catch {
+      continue;
+    }
+  }
+  return 29;
+}
+
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 const MONTHS = ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"];
+const LUNAR_MONTH_NAMES = [
+  "", "正月", "二月", "三月", "四月", "五月", "六月",
+  "七月", "八月", "九月", "十月", "冬月", "腊月",
+];
+const LUNAR_DAY_NAMES = [
+  "", "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
+  "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
+  "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十",
+];
 
 // ─── 日历网格 ───────────────────────────────────────────────────────────────
 
@@ -77,6 +100,62 @@ function CalendarGrid({ year, month, selectedDay, onSelectDay, today }: Calendar
               }`}
             >
               {day}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ─── 农历日历网格 ─────────────────────────────────────────────────────────────
+
+interface LunarCalendarGridProps {
+  year: number;       // 公历年份（用于导航参考）
+  lunarYear: number;  // 农历年份
+  month: number;      // 农历月份 1-12
+  selectedDay: number | null;
+  onSelectDay: (day: number) => void;
+}
+
+function LunarCalendarGrid({ year, lunarYear, month, selectedDay, onSelectDay }: LunarCalendarGridProps) {
+  const daysInMonth = getLunarMonthDays(lunarYear, month);
+  // 农历月初一对应的公历日期用于计算星期
+  const firstDayLunar = Lunar.fromYmd(lunarYear, month, 1);
+  const firstDaySolar = firstDayLunar.getSolar();
+  const firstWeekday = getWeekday(firstDaySolar.getYear(), firstDaySolar.getMonth(), firstDaySolar.getDay());
+
+  const cells: (number | null)[] = [];
+  for (let i = 0; i < firstWeekday; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+
+  return (
+    <div className="select-none">
+      {/* 星期标题行 */}
+      <div className="grid grid-cols-7 mb-1">
+        {WEEKDAYS.map((w) => (
+          <div key={w} className="text-center text-xs text-muted-foreground py-1.5 font-medium">
+            {w}
+          </div>
+        ))}
+      </div>
+      {/* 日期格子 */}
+      <div className="grid grid-cols-7 gap-0.5">
+        {cells.map((day, i) => {
+          if (day === null) return <div key={`empty-${i}`} />;
+          const isSelected = day === selectedDay;
+          return (
+            <button
+              key={day}
+              type="button"
+              onClick={() => onSelectDay(day)}
+              className={`relative h-9 w-full rounded-lg text-xs font-medium transition-all duration-150 ${
+                isSelected
+                  ? "bg-amber-500 text-white shadow-sm"
+                  : "text-foreground hover:bg-muted"
+              }`}
+            >
+              <span className="block leading-tight">{LUNAR_DAY_NAMES[day] || day}</span>
             </button>
           );
         })}
@@ -273,60 +352,160 @@ function ScrollWheel({ items, selected, onChange, wheelRef }: ScrollWheelProps) 
   );
 }
 
-// ─── DatePicker (日期选择) ──────────────────────────────────────────────────
+// ─── DatePicker (日期选择，支持公历/农历切换) ─────────────────────────────────
 
 export interface DatePickerProps {
   open: boolean;
   onClose: () => void;
-  onConfirm: (dateStr: string) => void; // "YYYY-MM-DD"
+  onConfirm: (dateStr: string) => void; // "YYYY-MM-DD" (始终为公历)
   defaultValue?: string; // "YYYY-MM-DD"
+  /** 是否显示公历/农历切换（默认 false，保持向后兼容） */
+  showCalendarToggle?: boolean;
+  /** 日历类型（受控），仅 showCalendarToggle 为 true 时有效 */
+  calendarType?: "solar" | "lunar";
+  /** 日历类型变更回调 */
+  onCalendarTypeChange?: (type: "solar" | "lunar") => void;
 }
 
-export function DatePicker({ open, onClose, onConfirm, defaultValue }: DatePickerProps) {
+export function DatePicker({
+  open, onClose, onConfirm, defaultValue,
+  showCalendarToggle = false,
+  calendarType: calendarTypeProp = "solar",
+  onCalendarTypeChange,
+}: DatePickerProps) {
+  // 内部日历类型状态（非受控时使用）
+  const [internalCalendarType, setInternalCalendarType] = useState<"solar" | "lunar">("solar");
+  const calendarType = showCalendarToggle ? calendarTypeProp : "solar";
+  const setCalendarType = (t: "solar" | "lunar") => {
+    if (showCalendarToggle) {
+      onCalendarTypeChange?.(t) || setInternalCalendarType(t);
+    }
+  };
+
   const now = useMemo(() => {
     const d = defaultValue ? new Date(defaultValue + "T00:00:00") : new Date();
     return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
   }, [defaultValue]);
 
+  // 公历状态
   const [year, setYear] = useState(now.year);
   const [month, setMonth] = useState(now.month);
+
+  // 农历状态（仅日历类型为农历时使用）
+  const [lunarYear, setLunarYear] = useState(now.year);
+  const [lunarMonth, setLunarMonth] = useState(1);
+
   const [selectedDay, setSelectedDay] = useState<number | null>(now.day);
   const [showYM, setShowYM] = useState(false);
 
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (open) {
-      setYear(now.year);
-      setMonth(now.month);
-      setSelectedDay(now.day);
+      const d = defaultValue ? new Date(defaultValue + "T00:00:00") : new Date();
+      setYear(d.getFullYear());
+      setMonth(d.getMonth() + 1);
+      setSelectedDay(d.getDate());
+
+      // 农历模式：从默认日期计算农历月日
+      const solar = Solar.fromYmd(d.getFullYear(), d.getMonth() + 1, d.getDate());
+      const lunar = solar.getLunar();
+      setLunarYear(lunar.getYear());
+      setLunarMonth(lunar.getMonth());
+      // 农历模式下 selectedDay 是农历日
+      if (calendarTypeProp === "lunar") {
+        setSelectedDay(lunar.getDay());
+      }
+
       setShowYM(false);
     }
-  }, [open, now.year, now.month, now.day]);
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   /* eslint-enable react-hooks/set-state-in-effect */
+
+  // 切换日历类型时同步农历状态
+  useEffect(() => {
+    if (!open) return;
+    if (calendarType === "lunar") {
+      // 从当前公历年月推算对应的农历
+      const solar = Solar.fromYmd(year, month, selectedDay || 1);
+      const lunar = solar.getLunar();
+      setLunarYear(lunar.getYear());
+      setLunarMonth(lunar.getMonth());
+      setSelectedDay(lunar.getDay());
+    } else {
+      // 从农历切换回公历：将农历日转为公历
+      if (selectedDay) {
+        try {
+          const lunar = Lunar.fromYmd(lunarYear, lunarMonth, selectedDay);
+          const solar = lunar.getSolar();
+          setYear(solar.getYear());
+          setMonth(solar.getMonth());
+          setSelectedDay(solar.getDay());
+        } catch {
+          // 如果转换失败，回退到今天
+          const d = new Date();
+          setYear(d.getFullYear());
+          setMonth(d.getMonth() + 1);
+          setSelectedDay(d.getDate());
+        }
+      }
+    }
+  }, [calendarType]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const today = useMemo(() => {
     const d = new Date();
     return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
   }, []);
 
+  // ── 公历月份导航 ──
   const handlePrevMonth = () => {
-    if (month === 1) { setYear(year - 1); setMonth(12); }
-    else setMonth(month - 1);
-  };
-
-  const handleNextMonth = () => {
-    if (month === 12) { setYear(year + 1); setMonth(1); }
-    else setMonth(month + 1);
-  };
-
-  const handleConfirm = () => {
-    if (selectedDay) {
-      onConfirm(toDateStr(year, month, selectedDay));
-      onClose();
+    if (calendarType === "lunar") {
+      if (lunarMonth === 1) { setLunarYear(lunarYear - 1); setLunarMonth(12); }
+      else setLunarMonth(lunarMonth - 1);
+    } else {
+      if (month === 1) { setYear(year - 1); setMonth(12); }
+      else setMonth(month - 1);
     }
   };
 
+  const handleNextMonth = () => {
+    if (calendarType === "lunar") {
+      if (lunarMonth === 12) { setLunarYear(lunarYear + 1); setLunarMonth(1); }
+      else setLunarMonth(lunarMonth + 1);
+    } else {
+      if (month === 12) { setYear(year + 1); setMonth(1); }
+      else setMonth(month + 1);
+    }
+  };
+
+  const handleConfirm = () => {
+    if (!selectedDay) return;
+
+    if (calendarType === "lunar") {
+      // 农历 → 公历转换
+      try {
+        const lunar = Lunar.fromYmd(lunarYear, lunarMonth, selectedDay);
+        const solar = lunar.getSolar();
+        onConfirm(toDateStr(solar.getYear(), solar.getMonth(), solar.getDay()));
+      } catch {
+        // 回退：使用安全转换
+        const maxDay = getLunarMonthDays(lunarYear, lunarMonth);
+        const safeDay = Math.min(selectedDay, maxDay);
+        const lunar = Lunar.fromYmd(lunarYear, lunarMonth, safeDay);
+        const solar = lunar.getSolar();
+        onConfirm(toDateStr(solar.getYear(), solar.getMonth(), solar.getDay()));
+      }
+    } else {
+      onConfirm(toDateStr(year, month, selectedDay));
+    }
+    onClose();
+  };
+
   if (!open) return null;
+
+  const isLunar = calendarType === "lunar";
+  const headerLabel = isLunar
+    ? `${lunarYear}年${LUNAR_MONTH_NAMES[lunarMonth] || lunarMonth + "月"}`
+    : `${year}年${MONTHS[month - 1]}`;
 
   const dialog = (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center">
@@ -341,7 +520,35 @@ export function DatePicker({ open, onClose, onConfirm, defaultValue }: DatePicke
           >
             取消
           </button>
-          <span className="text-sm font-semibold text-foreground">选择日期</span>
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-semibold text-foreground">选择日期</span>
+            {showCalendarToggle && (
+              <div className="flex items-center rounded-lg border border-border overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setCalendarType("solar")}
+                  className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    !isLunar
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  公历
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCalendarType("lunar")}
+                  className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    isLunar
+                      ? "bg-amber-500 text-white"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  农历
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={handleConfirm}
@@ -363,9 +570,11 @@ export function DatePicker({ open, onClose, onConfirm, defaultValue }: DatePicke
           <button
             type="button"
             onClick={() => setShowYM(true)}
-            className="text-sm font-semibold text-foreground hover:text-primary transition-colors px-2 py-1"
+            className={`text-sm font-semibold hover:text-primary transition-colors px-2 py-1 ${
+              isLunar ? "text-amber-600" : "text-foreground"
+            }`}
           >
-            {year}年{MONTHS[month - 1]}
+            {headerLabel}
           </button>
           <button
             type="button"
@@ -379,14 +588,78 @@ export function DatePicker({ open, onClose, onConfirm, defaultValue }: DatePicke
         {/* 日历或年月选择 */}
         {showYM ? (
           <YearMonthSelector
-            year={year}
-            month={month}
+            year={isLunar ? lunarYear : year}
+            month={isLunar ? lunarMonth : month}
             onSelectYearMonth={(y, m) => {
-              setYear(y);
-              setMonth(m);
+              if (isLunar) {
+                setLunarYear(y);
+                setLunarMonth(m);
+              } else {
+                setYear(y);
+                setMonth(m);
+              }
               setShowYM(false);
             }}
           />
+        ) : isLunar ? (
+          <>
+            <div className="px-5 pb-4">
+              <LunarCalendarGrid
+                year={year}
+                lunarYear={lunarYear}
+                month={lunarMonth}
+                selectedDay={selectedDay}
+                onSelectDay={setSelectedDay}
+              />
+            </div>
+            {/* 快捷按钮 */}
+            <div className="px-5 pb-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const d = new Date();
+                  const solar = Solar.fromYmd(d.getFullYear(), d.getMonth() + 1, d.getDate());
+                  const lunar = solar.getLunar();
+                  setLunarYear(lunar.getYear());
+                  setLunarMonth(lunar.getMonth());
+                  setSelectedDay(lunar.getDay());
+                }}
+                className="flex-1 py-2 rounded-lg text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:border-primary/40 transition-all"
+              >
+                今天
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const tomorrow = new Date();
+                  tomorrow.setDate(tomorrow.getDate() + 1);
+                  const solar = Solar.fromYmd(tomorrow.getFullYear(), tomorrow.getMonth() + 1, tomorrow.getDate());
+                  const lunar = solar.getLunar();
+                  setLunarYear(lunar.getYear());
+                  setLunarMonth(lunar.getMonth());
+                  setSelectedDay(lunar.getDay());
+                }}
+                className="flex-1 py-2 rounded-lg text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:border-primary/40 transition-all"
+              >
+                明天
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextWeek = new Date();
+                  nextWeek.setDate(nextWeek.getDate() + 7);
+                  const solar = Solar.fromYmd(nextWeek.getFullYear(), nextWeek.getMonth() + 1, nextWeek.getDate());
+                  const lunar = solar.getLunar();
+                  setLunarYear(lunar.getYear());
+                  setLunarMonth(lunar.getMonth());
+                  setSelectedDay(lunar.getDay());
+                }}
+                className="flex-1 py-2 rounded-lg text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:border-primary/40 transition-all"
+              >
+                下周
+              </button>
+            </div>
+          </>
         ) : (
           <>
             <div className="px-5 pb-4">

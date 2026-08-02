@@ -15,8 +15,11 @@ class Anniversary(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     date: Mapped[date] = mapped_column(Date, nullable=False)
 
-    # 重复规则 (yearly by default, none for one-time)
+    # 重复规则 (yearly/monthly/none)
     repeat_rule: Mapped[str] = mapped_column(String(20), default="yearly")
+
+    # 日历类型 (solar=公历, lunar=农历)
+    calendar_type: Mapped[str] = mapped_column(String(10), default="solar")
 
     # 可见范围 (personal: 仅自己可见, shared: 组内/指定用户共享)
     scope: Mapped[str] = mapped_column(String(20), default="shared")

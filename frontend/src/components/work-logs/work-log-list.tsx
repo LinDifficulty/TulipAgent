@@ -26,6 +26,7 @@ import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
 import { WorkLogDialog } from "./work-log-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { WeekPicker, MonthPicker } from "@/components/ui/date-time-picker";
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 export function WorkLogList() {
   const [logs, setLogs] = useState<WorkLogData[]>([]);
@@ -45,7 +46,7 @@ export function WorkLogList() {
 
   const [confirmDeleteLogId, setConfirmDeleteLogId] = useState<number | null>(null);
   const [confirmDeleteContent, setConfirmDeleteContent] = useState<{ logId: number; index: number } | null>(null);
-  const [detailContent, setDetailContent] = useState<{ content: string; logDate: string } | null>(null);
+  const [detailContent, setDetailContent] = useState<{ content: string; logDate: string; createdBy?: string; createdAt?: string } | null>(null);
 
   const loadLogs = useCallback(async () => {
     try {
@@ -373,7 +374,7 @@ export function WorkLogList() {
                     <div
                       key={item.index}
                       className="group flex items-start gap-2 px-3.5 py-2.5 hover:bg-muted/20 transition-colors cursor-pointer"
-                      onClick={() => setDetailContent({ content: item.content, logDate: log.log_date })}
+                      onClick={() => setDetailContent({ content: item.content, logDate: log.log_date, createdBy: log.created_by, createdAt: log.created_at })}
                     >
                       <p className="flex-1 text-[13px] text-foreground leading-relaxed">
                         {item.content}
@@ -466,14 +467,21 @@ export function WorkLogList() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3">
+            <div className="p-5 space-y-4">
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <Calendar className="h-3.5 w-3.5" />
                 <span className="text-foreground font-medium">{formatDate(detailContent.logDate)}</span>
               </div>
-              <p className="text-sm text-foreground leading-relaxed whitespace-pre-wrap">
-                {detailContent.content}
-              </p>
+              <div>
+                <p className="text-[11px] text-muted-foreground/60 mb-1">工作内容</p>
+                <p className="text-sm text-foreground leading-relaxed whitespace-pre-wrap">
+                  {detailContent.content}
+                </p>
+              </div>
+              <ShareInfoSection
+                createdBy={detailContent.createdBy}
+                createdAt={detailContent.createdAt}
+              />
             </div>
             <div className="flex justify-end px-5 py-3 border-t border-border">
               <Button variant="ghost" onClick={() => setDetailContent(null)}>关闭</Button>

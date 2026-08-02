@@ -10,6 +10,7 @@ import { useAuth } from "@/contexts/auth-context";
 import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
 import { TodoDialog } from "./todo-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 export function TodoList() {
   const { account, isAdmin } = useAuth();
@@ -261,12 +262,12 @@ export function TodoList() {
                         className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
                           todo.scope === "personal"
                             ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                            : todo.created_by === String(account?.id)
-                            ? "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                            : "bg-teal-100 text-teal-600 border-teal-300 dark:bg-teal-900/30 dark:text-teal-400 dark:border-teal-700"
+                            : (todo.shared_with && todo.shared_with.length > 0)
+                            ? "bg-emerald-100 text-emerald-600 border-emerald-300 dark:bg-emerald-900/30 dark:text-emerald-400 dark:border-emerald-700"
+                            : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
                         }`}
                       >
-                        {todo.scope === "personal" ? "个人" : todo.created_by === String(account?.id) ? "共享" : "组内共享"}
+                        {todo.scope === "personal" ? "个人" : (todo.shared_with && todo.shared_with.length > 0) ? "指定共享" : "组内共享"}
                       </span>
                       {todo.due_date && (
                         <p className="text-[10px] text-muted-foreground tabular-nums">
@@ -449,11 +450,68 @@ export function TodoList() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3">
-              <p className="text-sm font-medium text-foreground">{detailTodo.title}</p>
-              <p className="text-sm text-muted-foreground leading-relaxed whitespace-pre-wrap">
-                {detailTodo.description || "暂无描述"}
-              </p>
+            <div className="p-5 space-y-4">
+              {/* 标题 */}
+              <div>
+                <p className={`text-sm font-semibold ${detailTodo.completed ? "text-muted-foreground line-through" : "text-foreground"}`}>
+                  {detailTodo.title}
+                </p>
+              </div>
+
+              {/* 描述 */}
+              <div className="pt-1">
+                <p className="text-[11px] text-muted-foreground/60 mb-1">描述</p>
+                <p className="text-sm text-foreground/80 leading-relaxed whitespace-pre-wrap">
+                  {detailTodo.description || "暂无描述"}
+                </p>
+              </div>
+
+              {/* 基本信息 */}
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground/60 w-14 shrink-0">优先级</span>
+                  <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                    detailTodo.priority === "high"
+                      ? "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                      : detailTodo.priority === "low"
+                      ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
+                      : "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                  }`}>
+                    {{high: "高优先级", medium: "中优先级", low: "低优先级"}[detailTodo.priority || "medium"]}
+                  </span>
+                </div>
+                {detailTodo.due_date && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-muted-foreground/60 w-14 shrink-0">截止</span>
+                    <span className="text-foreground font-medium">{detailTodo.due_date}</span>
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground/60 w-14 shrink-0">状态</span>
+                  {detailTodo.completed ? (
+                    <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                      已完成
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
+                      进行中
+                    </span>
+                  )}
+                </div>
+                {detailTodo.completed_at && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-muted-foreground/60 w-14 shrink-0">完成于</span>
+                    <span className="text-foreground/80">{detailTodo.completed_at.slice(0, 10)}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* 共享信息 */}
+              <ShareInfoSection
+                scope={detailTodo.scope}
+                sharedWith={detailTodo.shared_with}
+                createdBy={detailTodo.created_by}
+              />
             </div>
             <div className="flex justify-end px-5 py-3 border-t border-border">
               <Button variant="ghost" onClick={() => setDetailTodo(null)}>

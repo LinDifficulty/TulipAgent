@@ -11,6 +11,7 @@ import { MeterReadingDialog } from "./meter-reading-dialog";
 import { MonthlyChart } from "./monthly-chart";
 import { MonthlyAverageCard } from "./monthly-average-card";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 export function RentalList() {
   const [readings, setReadings] = useState<MeterReadingData[]>([]);
@@ -422,6 +423,15 @@ export function RentalList() {
                   </p>
                 </div>
               )}
+
+              {/* 共享信息 */}
+              <ShareInfoSection
+                scope={detailReading.scope}
+                sharedWith={detailReading.shared_with}
+                createdBy={detailReading.created_by}
+                createdAt={detailReading.created_at}
+                updatedAt={detailReading.updated_at || undefined}
+              />
             </div>
             <div className="flex justify-end px-5 py-3 border-t border-border">
               <Button variant="ghost" onClick={() => setDetailReading(null)}>关闭</Button>

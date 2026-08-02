@@ -276,6 +276,7 @@ export interface AnniversaryData {
   description?: string;
   date: string;
   repeat_rule?: string;
+  calendar_type?: string;  // solar=公历, lunar=农历
   scope?: string;
   shared_with?: string[];
   created_by?: string;
@@ -1032,7 +1033,6 @@ export async function adminRemoveGroupMember(
 export interface ShoppingItemData {
   id: number;
   name: string;
-  quantity?: string | null;
   notes?: string | null;
   category: string;       // online=网购, offline=线下
   purchased: boolean;
@@ -1046,7 +1046,6 @@ export interface ShoppingItemData {
 
 export async function createShoppingItem(data: {
   name: string;
-  quantity?: string;
   notes?: string;
   category?: string;
   scope?: string;
@@ -1084,7 +1083,6 @@ export async function updateShoppingItem(
   id: number,
   data: {
     name?: string;
-    quantity?: string;
     notes?: string;
     category?: string;
     purchased?: boolean;

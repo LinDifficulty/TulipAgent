@@ -10,6 +10,7 @@ import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
 import { useAuth } from "@/contexts/auth-context";
 import { TaskDialog } from "./task-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 // ─── Priority border colors ──────────────────────────────────────────────────
 
@@ -657,11 +658,14 @@ export function TaskList() {
                 </button>
               </div>
               <div className="p-5 space-y-4">
-                <p className={`text-sm font-medium ${isCompleted ? "text-muted-foreground line-through" : "text-foreground"}`}>
-                  {detailTask.content}
-                </p>
+                {/* 任务内容 */}
+                <div>
+                  <p className={`text-sm font-semibold leading-relaxed ${isCompleted ? "text-muted-foreground line-through" : "text-foreground"}`}>
+                    {detailTask.content}
+                  </p>
+                </div>
 
-                {/* Progress bar */}
+                {/* 进度条 */}
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="text-xs text-muted-foreground">进度</span>
@@ -675,46 +679,56 @@ export function TaskList() {
                   </div>
                 </div>
 
-                <div className="space-y-1.5 text-xs text-muted-foreground">
+                {/* 基本信息 */}
+                <div className="space-y-2 text-xs">
                   <div className="flex items-center gap-2">
-                    <span className="text-muted-foreground/50 w-14 shrink-0">开始</span>
+                    <span className="text-muted-foreground/60 w-14 shrink-0">开始</span>
                     <span className="text-foreground font-medium">{formatFull(startTs)}</span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-muted-foreground/50 w-14 shrink-0">结束</span>
+                    <span className="text-muted-foreground/60 w-14 shrink-0">结束</span>
                     <span className="text-foreground font-medium">
                       {detailTask.end_date ? formatFull(endTs) : "至今"}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-muted-foreground/50 w-14 shrink-0">持续</span>
+                    <span className="text-muted-foreground/60 w-14 shrink-0">持续</span>
                     <span className="text-foreground font-medium">{durationDays} 天</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-muted-foreground/60 w-14 shrink-0">优先级</span>
+                    <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
+                      detailTask.priority === "high"
+                        ? "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                        : detailTask.priority === "low"
+                        ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
+                        : "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                    }`}>
+                      {PRIORITY_LABEL[detailTask.priority]}优先级
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-muted-foreground/60 w-14 shrink-0">状态</span>
+                    {isCompleted ? (
+                      <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                        已完成
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300">
+                        进行中
+                      </span>
+                    )}
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
-                    detailTask.priority === "high"
-                      ? "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300"
-                      : detailTask.priority === "low"
-                      ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
-                      : "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
-                  }`}>
-                    {PRIORITY_LABEL[detailTask.priority]}优先级
-                  </span>
-                  <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
-                    detailTask.scope === "personal"
-                      ? "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600"
-                      : "bg-blue-100 text-blue-600 border-blue-300 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-700"
-                  }`}>
-                    {detailTask.scope === "personal" ? "个人" : "共享"}
-                  </span>
-                  {isCompleted && (
-                    <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
-                      已完成
-                    </span>
-                  )}
-                </div>
+                {/* 共享信息 */}
+                <ShareInfoSection
+                  scope={detailTask.scope}
+                  sharedWith={detailTask.shared_with}
+                  createdBy={detailTask.created_by}
+                  createdAt={detailTask.created_at}
+                  updatedAt={detailTask.updated_at || undefined}
+                />
               </div>
               <div className="flex justify-end px-5 py-3 border-t border-border">
                 <Button variant="ghost" onClick={() => setDetailTask(null)}>关闭</Button>
