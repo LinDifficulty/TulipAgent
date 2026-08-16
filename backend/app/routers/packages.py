@@ -17,7 +17,7 @@ from ..models.account import Account
 from ..config import get_settings
 from ..auth import get_current_account
 from ..services.package_service import detect_carrier, refresh_package_status
-from ._sharing_utils import (
+from ..sharing_utils import (
     build_access_filter, can_access_item, can_modify_item,
     shared_with_to_json, shared_with_from_json,
 )

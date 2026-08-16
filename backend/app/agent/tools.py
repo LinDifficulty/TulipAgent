@@ -28,7 +28,50 @@ from ..models.task import Task
 from ..models.shopping import ShoppingItem
 from ..models.account import Account
 from ..services.package_service import detect_carrier, refresh_package_status
+from ..sharing_utils import build_access_filter, can_access_item, shared_with_to_json
 from .context import current_account_id, current_group_id, current_is_admin
+
+
+async def _resolve_shared_with(
+    session: AsyncSession,
+    shared_with: Optional[str],
+    scope: Optional[str],
+    group_id: Optional[int],
+) -> Optional[str]:
+    """将 shared_with 输入解析为 JSON 字符串。
+
+    支持逗号分隔的账号ID或昵称（昵称仅在同组内查找）。
+    仅当 scope 为 "shared" 时生效，否则返回 None。
+    """
+    if scope != "shared" or not shared_with:
+        return None
+    parts = [p.strip() for p in shared_with.split(",") if p.strip()]
+    if not parts:
+        return None
+
+    ids: list[str] = []
+    nicknames: list[str] = []
+    for part in parts:
+        if part.isdigit():
+            ids.append(part)
+        else:
+            nicknames.append(part)
+
+    if nicknames and group_id is not None:
+        result = await session.execute(
+            select(Account).where(
+                Account.group_id == group_id,
+                Account.nickname.in_(nicknames),
+            )
+        )
+        ids.extend(str(a.id) for a in result.scalars().all())
+
+    # 去重，保持顺序
+    unique: list[str] = []
+    for i in ids:
+        if i not in unique:
+            unique.append(i)
+    return shared_with_to_json(unique)
 
 
 # ==================== 日程工具 ====================
@@ -41,6 +84,8 @@ async def create_event(
     description: Optional[str] = None,
     remind_before: int = 30,
     repeat_rule: str = "none",
+    scope: str = "shared",
+    shared_with: Optional[str] = None,
 ) -> str:
     """创建日程事件。
 
@@ -51,11 +96,14 @@ async def create_event(
         description: 事件描述（可选）
         remind_before: 提前提醒分钟数，默认30
         repeat_rule: 重复规则（none/daily/weekly/monthly/yearly）
+        scope: 可见范围（personal: 仅自己可见, shared: 共享，默认shared）
+        shared_with: 指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
+        shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
         event = Event(
             title=title,
             description=description,
@@ -63,8 +111,10 @@ async def create_event(
             end_time=datetime.strptime(end_time, "%Y-%m-%d %H:%M") if end_time else None,
             remind_before=remind_before,
             repeat_rule=repeat_rule,
+            scope=scope,
+            shared_with=shared_with_json,
             created_by=account_id or "system",
-            group_id=group_id,
+            group_id=group_id if (scope == "shared" and not shared_with_json) else None,
         )
         session.add(event)
         await session.commit()
@@ -83,13 +133,13 @@ async def list_events(
         end_date: 结束日期，格式：YYYY-MM-DD（可选，默认7天后）
     """
     account_id = current_account_id.get()
+    group_id = current_group_id.get()
 
     async with async_session_factory() as session:
         query = select(Event)
 
-        # 仅显示自己创建的事件
-        if account_id:
-            query = query.where(Event.created_by == account_id)
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = query.where(build_access_filter(Event, account_id or "system", group_id))
 
         if start_date:
             start = datetime.strptime(start_date, "%Y-%m-%d")
@@ -132,6 +182,8 @@ async def update_event(
     description: Optional[str] = None,
     remind_before: Optional[int] = None,
     repeat_rule: Optional[str] = None,
+    scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """编辑日程事件。
 
@@ -143,8 +195,11 @@ async def update_event(
         description: 新描述（可选）
         remind_before: 新提前提醒分钟数（可选）
         repeat_rule: 新重复规则（none/daily/weekly/monthly/yearly，可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 共享，可选）
+        shared_with: 新指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
+    group_id = current_group_id.get()
 
     async with async_session_factory() as session:
         event = await session.get(Event, event_id)
@@ -169,6 +224,12 @@ async def update_event(
             event.remind_before = remind_before
         if repeat_rule is not None:
             event.repeat_rule = repeat_rule
+        if scope is not None:
+            event.scope = scope
+        if shared_with is not None:
+            event.shared_with = await _resolve_shared_with(session, shared_with, event.scope, group_id)
+        if scope is not None or shared_with is not None:
+            event.group_id = group_id if (event.scope == "shared" and not event.shared_with) else None
 
         event.updated_at = datetime.now(timezone.utc)
         await session.commit()
@@ -207,6 +268,7 @@ async def add_todo(
     due_date: Optional[str] = None,
     priority: str = "medium",
     scope: str = "shared",
+    shared_with: Optional[str] = None,
 ) -> str:
     """添加待办事项。
 
@@ -215,20 +277,23 @@ async def add_todo(
         description: 描述（可选）
         due_date: 截止日期，格式：YYYY-MM-DD（可选）
         priority: 优先级（low/medium/high）
-        scope: 可见范围（personal: 仅自己可见, shared: 组内共享，默认shared）
+        scope: 可见范围（personal: 仅自己可见, shared: 共享，默认shared）
+        shared_with: 指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
+        shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
         todo = Todo(
             title=title,
             description=description,
             due_date=datetime.strptime(due_date, "%Y-%m-%d").date() if due_date else None,
             priority=priority,
             scope=scope,
+            shared_with=shared_with_json,
             created_by=account_id or "system",
-            group_id=group_id if scope == "shared" else None,
+            group_id=group_id if (scope == "shared" and not shared_with_json) else None,
         )
         session.add(todo)
         await session.commit()
@@ -248,16 +313,8 @@ async def list_todos(
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
-        query = select(Todo)
-
-        # 按用户组过滤：组内共享 + 自己创建的（含个人）
-        if group_id is not None:
-            query = query.where(or_(
-                Todo.group_id == group_id,
-                Todo.created_by == account_id,
-            ))
-        elif account_id:
-            query = query.where(Todo.created_by == account_id)
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = select(Todo).where(build_access_filter(Todo, account_id or "system", group_id))
 
         # 始终过滤已删除的待办
         query = query.where(Todo.deleted == False)
@@ -297,6 +354,7 @@ async def update_todo(
     due_date: Optional[str] = None,
     priority: Optional[str] = None,
     scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """编辑待办事项。
 
@@ -306,7 +364,8 @@ async def update_todo(
         description: 新描述（可选）
         due_date: 新截止日期，格式：YYYY-MM-DD（可选）
         priority: 新优先级（low/medium/high，可选）
-        scope: 新可见范围（personal: 仅自己可见, shared: 组内共享，可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 共享，可选）
+        shared_with: 新指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
@@ -332,7 +391,10 @@ async def update_todo(
             todo.priority = priority
         if scope is not None:
             todo.scope = scope
-            todo.group_id = group_id if scope == "shared" else None
+        if shared_with is not None:
+            todo.shared_with = await _resolve_shared_with(session, shared_with, todo.scope, group_id)
+        if scope is not None or shared_with is not None:
+            todo.group_id = group_id if (todo.scope == "shared" and not todo.shared_with) else None
 
         await session.commit()
         return f"✅ 已更新待办「{todo.title}」"
@@ -353,16 +415,8 @@ async def complete_todo(todo_id: int) -> str:
         if not todo:
             return f"❌ 未找到待办 ID: {todo_id}"
 
-        # 权限检查：创建者、管理员，或同组成员可操作共享待办
-        is_owner = account_id and todo.created_by == account_id
-        is_admin = current_is_admin.get()
-        is_same_group = (
-            todo.scope == "shared"
-            and todo.group_id is not None
-            and group_id is not None
-            and todo.group_id == group_id
-        )
-        if not is_owner and not is_admin and not is_same_group:
+        # 权限检查：创建者、管理员，或共享成员（组内/指定）可操作
+        if not current_is_admin.get() and not can_access_item(todo, account_id or "", group_id):
             return "❌ 无权操作此待办"
 
         todo.completed = True
@@ -386,16 +440,8 @@ async def restore_todo(todo_id: int) -> str:
         if not todo:
             return f"❌ 未找到待办 ID: {todo_id}"
 
-        # 权限检查：创建者、管理员，或同组成员可操作共享待办
-        is_owner = account_id and todo.created_by == account_id
-        is_admin = current_is_admin.get()
-        is_same_group = (
-            todo.scope == "shared"
-            and todo.group_id is not None
-            and group_id is not None
-            and todo.group_id == group_id
-        )
-        if not is_owner and not is_admin and not is_same_group:
+        # 权限检查：创建者、管理员，或共享成员（组内/指定）可操作
+        if not current_is_admin.get() and not can_access_item(todo, account_id or "", group_id):
             return "❌ 无权操作此待办"
 
         todo.completed = False
@@ -438,14 +484,16 @@ async def add_package(
     item_name: str,
     scope: str = "shared",
     phone: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """添加快递包裹，自动识别快递公司并查询最新状态。
 
     Args:
         tracking_number: 快递单号
         item_name: 物品名称/描述
-        scope: 可见范围（personal: 仅自己可见, shared: 组内共享，默认shared）
+        scope: 可见范围（personal: 仅自己可见, shared: 共享，默认shared）
         phone: 手机号（可选，顺丰/中通等快递公司查询需要完整手机号）
+        shared_with: 指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
@@ -470,6 +518,7 @@ async def add_package(
         # 查询初始状态
         tracking_data = await refresh_package_status(carrier_code, tracking_number, phone)
 
+        shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
         package = Package(
             tracking_number=tracking_number,
             item_name=item_name,
@@ -480,8 +529,9 @@ async def add_package(
             last_update=tracking_data["last_update"],
             tracking_info=json.dumps(tracking_data["tracking_info"], ensure_ascii=False),
             scope=scope,
+            shared_with=shared_with_json,
             created_by=account_id or "system",
-            group_id=group_id if scope == "shared" else None,
+            group_id=group_id if (scope == "shared" and not shared_with_json) else None,
         )
         session.add(package)
         await session.commit()
@@ -499,16 +549,8 @@ async def list_packages(show_all: bool = False) -> str:
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
-        query = select(Package)
-
-        # 按用户组过滤：组内共享 + 自己创建的（含个人）
-        if group_id is not None:
-            query = query.where(or_(
-                Package.group_id == group_id,
-                Package.created_by == account_id,
-            ))
-        elif account_id:
-            query = query.where(Package.created_by == account_id)
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = select(Package).where(build_access_filter(Package, account_id or "system", group_id))
 
         if not show_all:
             query = query.where(Package.status.notin_(["已签收"]))
@@ -568,6 +610,7 @@ async def update_package(
     tracking_number: Optional[str] = None,
     item_name: Optional[str] = None,
     scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """修改快递记录信息。修改单号后会自动重新识别快递公司并刷新物流。
 
@@ -575,7 +618,8 @@ async def update_package(
         package_id: 快递ID
         tracking_number: 新的快递单号（可选）
         item_name: 新的物品名称（可选）
-        scope: 新的可见范围（personal: 仅自己可见, shared: 组内共享，可选）
+        scope: 新的可见范围（personal: 仅自己可见, shared: 共享，可选）
+        shared_with: 新指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
@@ -618,7 +662,10 @@ async def update_package(
             package.item_name = item_name
         if scope is not None:
             package.scope = scope
-            package.group_id = group_id if scope == "shared" else None
+        if shared_with is not None:
+            package.shared_with = await _resolve_shared_with(session, shared_with, package.scope, group_id)
+        if scope is not None or shared_with is not None:
+            package.group_id = group_id if (package.scope == "shared" and not package.shared_with) else None
 
         package.updated_at = datetime.now(timezone.utc)
         await session.commit()
@@ -670,6 +717,7 @@ async def add_anniversary(
     description: Optional[str] = None,
     repeat_rule: str = "yearly",
     scope: str = "shared",
+    shared_with: Optional[str] = None,
 ) -> str:
     """添加纪念日。
     Args:
@@ -677,20 +725,23 @@ async def add_anniversary(
         date: 日期，格式：YYYY-MM-DD
         description: 描述（可选）
         repeat_rule: 重复规则（yearly/none）
-        scope: 可见范围（personal: 仅自己可见, shared: 组内共享，默认shared）
+        scope: 可见范围（personal: 仅自己可见, shared: 共享，默认shared）
+        shared_with: 指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
+        shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
         anniversary = Anniversary(
             title=title,
             description=description,
             date=datetime.strptime(date, "%Y-%m-%d").date(),
             repeat_rule=repeat_rule,
             scope=scope,
+            shared_with=shared_with_json,
             created_by=account_id or "system",
-            group_id=group_id if scope == "shared" else None,
+            group_id=group_id if (scope == "shared" and not shared_with_json) else None,
         )
         session.add(anniversary)
         await session.commit()
@@ -704,15 +755,10 @@ async def list_anniversaries() -> str:
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
-        query = select(Anniversary)
-
-        if group_id is not None:
-            query = query.where(or_(
-                Anniversary.group_id == group_id,
-                Anniversary.created_by == account_id,
-            ))
-        elif account_id:
-            query = query.where(Anniversary.created_by == account_id)
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = select(Anniversary).where(
+            build_access_filter(Anniversary, account_id or "system", group_id)
+        )
 
         query = query.order_by(Anniversary.date)
         result = await session.execute(query)
@@ -777,6 +823,7 @@ async def update_anniversary(
     description: Optional[str] = None,
     repeat_rule: Optional[str] = None,
     scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """编辑纪念日。
 
@@ -786,7 +833,8 @@ async def update_anniversary(
         date: 新日期，格式：YYYY-MM-DD（可选）
         description: 新描述（可选）
         repeat_rule: 新重复规则（yearly/none，可选）
-        scope: 新可见范围（personal: 仅自己可见, shared: 组内共享，可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 共享，可选）
+        shared_with: 新指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
@@ -812,7 +860,10 @@ async def update_anniversary(
             anniversary.repeat_rule = repeat_rule
         if scope is not None:
             anniversary.scope = scope
-            anniversary.group_id = group_id if scope == "shared" else None
+        if shared_with is not None:
+            anniversary.shared_with = await _resolve_shared_with(session, shared_with, anniversary.scope, group_id)
+        if scope is not None or shared_with is not None:
+            anniversary.group_id = group_id if (anniversary.scope == "shared" and not anniversary.shared_with) else None
 
         anniversary.updated_at = datetime.now(timezone.utc)
         await session.commit()
@@ -1120,6 +1171,8 @@ async def add_meter_reading(
     cold_water_reading: float,
     hot_water_reading: float,
     notes: Optional[str] = None,
+    scope: str = "shared",
+    shared_with: Optional[str] = None,
 ) -> str:
     """添加水电抄表记录。当用户提供水电表读数时自动调用。
 
@@ -1129,6 +1182,8 @@ async def add_meter_reading(
         cold_water_reading: 凉水表读数（吨）
         hot_water_reading: 热水表读数（吨）
         notes: 备注（可选）
+        scope: 可见范围（personal: 仅自己可见, shared: 共享，默认shared）
+        shared_with: 指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
@@ -1146,14 +1201,17 @@ async def add_meter_reading(
         if existing.scalar_one_or_none():
             return f"⚠️ {reading_date} 已有抄表记录，请使用更新功能或选择其他日期"
 
+        shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
         reading = MeterReading(
             reading_date=target_date,
             electricity_reading=electricity_reading,
             cold_water_reading=cold_water_reading,
             hot_water_reading=hot_water_reading,
             notes=notes,
+            scope=scope,
+            shared_with=shared_with_json,
             created_by=account_id or "system",
-            group_id=group_id,
+            group_id=group_id if (scope == "shared" and not shared_with_json) else None,
         )
         session.add(reading)
         await session.commit()
@@ -1182,16 +1240,10 @@ async def list_meter_readings(
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
-        query = select(MeterReading)
-
-        if group_id is not None:
-            from sqlalchemy import or_
-            query = query.where(or_(
-                MeterReading.group_id == group_id,
-                MeterReading.created_by == (account_id or "system"),
-            ))
-        else:
-            query = query.where(MeterReading.created_by == (account_id or "system"))
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = select(MeterReading).where(
+            build_access_filter(MeterReading, account_id or "system", group_id)
+        )
 
         if start_date:
             start = datetime.strptime(start_date, "%Y-%m-%d").date()
@@ -1243,15 +1295,10 @@ async def get_rental_summary(
         query_start = date(target_year - 1, 12, 1)
         query_end = date(target_year, 12, 31)
 
-        query = select(MeterReading)
-        if group_id is not None:
-            from sqlalchemy import or_
-            query = query.where(or_(
-                MeterReading.group_id == group_id,
-                MeterReading.created_by == (account_id or "system"),
-            ))
-        else:
-            query = query.where(MeterReading.created_by == (account_id or "system"))
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = select(MeterReading).where(
+            build_access_filter(MeterReading, account_id or "system", group_id)
+        )
 
         query = query.where(
             MeterReading.reading_date >= query_start,
@@ -1331,6 +1378,8 @@ async def update_meter_reading(
     cold_water_reading: Optional[float] = None,
     hot_water_reading: Optional[float] = None,
     notes: Optional[str] = None,
+    scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """修改抄表记录。
 
@@ -1341,8 +1390,11 @@ async def update_meter_reading(
         cold_water_reading: 新凉水表读数（可选）
         hot_water_reading: 新热水表读数（可选）
         notes: 新备注（可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 共享，可选）
+        shared_with: 新指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
+    group_id = current_group_id.get()
 
     async with async_session_factory() as session:
         reading = await session.get(MeterReading, reading_id)
@@ -1362,6 +1414,12 @@ async def update_meter_reading(
             reading.hot_water_reading = hot_water_reading
         if notes is not None:
             reading.notes = notes
+        if scope is not None:
+            reading.scope = scope
+        if shared_with is not None:
+            reading.shared_with = await _resolve_shared_with(session, shared_with, reading.scope, group_id)
+        if scope is not None or shared_with is not None:
+            reading.group_id = group_id if (reading.scope == "shared" and not reading.shared_with) else None
 
         reading.updated_at = datetime.now(timezone.utc)
         await session.commit()
@@ -1400,6 +1458,8 @@ async def create_task(
     end_date: Optional[str] = None,
     priority: str = "medium",
     progress: int = 0,
+    scope: str = "shared",
+    shared_with: Optional[str] = None,
 ) -> str:
     """创建工作任务，用于跟踪工作项的起止时间和进度。
 
@@ -1409,19 +1469,24 @@ async def create_task(
         end_date: 结束日期，格式：YYYY-MM-DD（可选）
         priority: 优先级（low/medium/high，默认medium）
         progress: 初始进度 0-100（默认0）
+        scope: 可见范围（personal: 仅自己可见, shared: 共享，默认shared）
+        shared_with: 指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
+        shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
         task = Task(
             content=content,
             start_date=datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else _today_shanghai(),
             end_date=datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else None,
             priority=priority,
             progress=progress,
+            scope=scope,
+            shared_with=shared_with_json,
             created_by=account_id or "system",
-            group_id=group_id,
+            group_id=group_id if (scope == "shared" and not shared_with_json) else None,
         )
         session.add(task)
         await session.commit()
@@ -1440,9 +1505,11 @@ async def list_tasks(
         archived: 是否显示已归档任务，默认False（仅显示进行中）
     """
     account_id = current_account_id.get()
+    group_id = current_group_id.get()
 
     async with async_session_factory() as session:
-        query = select(Task).where(Task.created_by == (account_id or "system"))
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = select(Task).where(build_access_filter(Task, account_id or "system", group_id))
 
         query = query.where(Task.archived == archived)
 
@@ -1481,6 +1548,8 @@ async def update_task(
     end_date: Optional[str] = None,
     priority: Optional[str] = None,
     progress: Optional[int] = None,
+    scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """编辑工作任务。
 
@@ -1491,8 +1560,11 @@ async def update_task(
         end_date: 新结束日期，格式：YYYY-MM-DD（可选，传空字符串可清除）
         priority: 新优先级（low/medium/high，可选）
         progress: 新进度 0-100（可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 共享，可选）
+        shared_with: 新指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
+    group_id = current_group_id.get()
 
     async with async_session_factory() as session:
         task = await session.get(Task, task_id)
@@ -1515,6 +1587,12 @@ async def update_task(
             task.priority = priority
         if progress is not None:
             task.progress = max(0, min(100, progress))
+        if scope is not None:
+            task.scope = scope
+        if shared_with is not None:
+            task.shared_with = await _resolve_shared_with(session, shared_with, task.scope, group_id)
+        if scope is not None or shared_with is not None:
+            task.group_id = group_id if (task.scope == "shared" and not task.shared_with) else None
 
         task.updated_at = datetime.now(timezone.utc)
         await session.commit()
@@ -1603,6 +1681,7 @@ async def add_shopping_item(
     quantity: Optional[str] = None,
     notes: Optional[str] = None,
     scope: str = "shared",
+    shared_with: Optional[str] = None,
 ) -> str:
     """添加购物清单项。当用户说"要买XX"、"加个购物清单"、"记个购物"时调用。
 
@@ -1611,20 +1690,23 @@ async def add_shopping_item(
         category: 分类（online: 网购, offline: 线下，默认offline）
         quantity: 数量/规格（可选，如"2个"、"500g"）
         notes: 备注（可选）
-        scope: 可见范围（personal: 仅自己可见, shared: 组内共享，默认shared）
+        scope: 可见范围（personal: 仅自己可见, shared: 共享，默认shared）
+        shared_with: 指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
+        shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
         item = ShoppingItem(
             name=name,
             quantity=quantity,
             notes=notes,
             category=category,
             scope=scope,
+            shared_with=shared_with_json,
             created_by=account_id or "system",
-            group_id=group_id if scope == "shared" else None,
+            group_id=group_id if (scope == "shared" and not shared_with_json) else None,
         )
         session.add(item)
         await session.commit()
@@ -1648,16 +1730,10 @@ async def list_shopping_items(
     group_id = current_group_id.get()
 
     async with async_session_factory() as session:
-        query = select(ShoppingItem)
-
-        # 按用户组过滤
-        if group_id is not None:
-            query = query.where(or_(
-                ShoppingItem.group_id == group_id,
-                ShoppingItem.created_by == account_id,
-            ))
-        elif account_id:
-            query = query.where(ShoppingItem.created_by == account_id)
+        # 可见：自己创建的 + 组内共享 + 指定共享给自己的
+        query = select(ShoppingItem).where(
+            build_access_filter(ShoppingItem, account_id or "system", group_id)
+        )
 
         if category:
             query = query.where(ShoppingItem.category == category)
@@ -1688,6 +1764,7 @@ async def update_shopping_item(
     notes: Optional[str] = None,
     category: Optional[str] = None,
     scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
 ) -> str:
     """编辑购物清单项。
 
@@ -1697,7 +1774,8 @@ async def update_shopping_item(
         quantity: 新数量/规格（可选）
         notes: 新备注（可选）
         category: 新分类（online: 网购, offline: 线下，可选）
-        scope: 新可见范围（personal: 仅自己可见, shared: 组内共享，可选）
+        scope: 新可见范围（personal: 仅自己可见, shared: 共享，可选）
+        shared_with: 新指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）
     """
     account_id = current_account_id.get()
     group_id = current_group_id.get()
@@ -1722,7 +1800,10 @@ async def update_shopping_item(
             item.category = category
         if scope is not None:
             item.scope = scope
-            item.group_id = group_id if scope == "shared" else None
+        if shared_with is not None:
+            item.shared_with = await _resolve_shared_with(session, shared_with, item.scope, group_id)
+        if scope is not None or shared_with is not None:
+            item.group_id = group_id if (item.scope == "shared" and not item.shared_with) else None
 
         item.updated_at = datetime.now(timezone.utc)
         await session.commit()
@@ -1744,16 +1825,8 @@ async def toggle_shopping_purchased(item_id: int) -> str:
         if not item:
             return f"❌ 未找到购物清单项 ID: {item_id}"
 
-        # 同组成员可标记购买
-        is_owner = account_id and item.created_by == account_id
-        is_same_group = (
-            item.scope == "shared"
-            and item.group_id is not None
-            and group_id is not None
-            and item.group_id == group_id
-        )
-        is_admin = current_is_admin.get()
-        if not is_owner and not is_same_group and not is_admin:
+        # 创建者、管理员，或共享成员（组内/指定）可标记购买
+        if not current_is_admin.get() and not can_access_item(item, account_id or "", group_id):
             return "❌ 无权操作此购物清单项"
 
         item.purchased = not item.purchased

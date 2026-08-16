@@ -42,7 +42,7 @@ export function PhoneDialog({
     setSubmitting(true);
     setError("");
     try {
-      await updateMyProfile({ phone: trimmed || null });
+      await updateMyProfile({ phone: trimmed });
       onSaved();
       onClose();
     } catch (err: unknown) {

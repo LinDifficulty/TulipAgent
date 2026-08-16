@@ -93,7 +93,7 @@ export function TodoDialog({ open, onClose, onCreated, onUpdated, editTodo }: To
       if (isEdit && editTodo?.id) {
         const updated = await updateTodo(editTodo.id, {
           title,
-          description: description || undefined,
+          description: description,
           due_date: dueDate || "",
           priority: priority as "low" | "medium" | "high",
           scope,
@@ -103,7 +103,7 @@ export function TodoDialog({ open, onClose, onCreated, onUpdated, editTodo }: To
       } else {
         const todo: TodoData = {
           title,
-          description: description || undefined,
+          description: description,
           due_date: dueDate || "",
           priority: priority as "low" | "medium" | "high",
           scope,

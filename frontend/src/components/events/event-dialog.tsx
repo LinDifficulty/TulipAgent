@@ -108,7 +108,7 @@ export function EventDialog({ open, onClose, onCreated, onUpdated, editEvent }: 
       if (isEdit && editEvent?.id) {
         const updated = await updateEvent(editEvent.id, {
           title,
-          description: description || undefined,
+          description: description,
           start_time: formatLocal(startTime),
           end_time: endTime ? formatLocal(endTime) : undefined,
         });
@@ -116,7 +116,7 @@ export function EventDialog({ open, onClose, onCreated, onUpdated, editEvent }: 
       } else {
         const event: EventData = {
           title,
-          description: description || undefined,
+          description: description,
           start_time: formatLocal(startTime),
           end_time: endTime ? formatLocal(endTime) : undefined,
         };

@@ -13,7 +13,7 @@ from ..models.rental import MeterReading
 from ..models.account import Account
 from ..auth import get_current_account
 from ..config import get_settings
-from ._sharing_utils import (
+from ..sharing_utils import (
     build_access_filter, can_access_item, can_modify_item,
     shared_with_to_json, shared_with_from_json,
 )

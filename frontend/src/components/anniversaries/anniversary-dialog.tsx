@@ -74,7 +74,7 @@ export function AnniversaryDialog({ open, onClose, onCreated }: AnniversaryDialo
       setError("");
       const data: AnniversaryData = {
         title,
-        description: description || undefined,
+        description: description,
         date: anniversaryDate,
         repeat_rule: repeatRule,
         calendar_type: calendarType,

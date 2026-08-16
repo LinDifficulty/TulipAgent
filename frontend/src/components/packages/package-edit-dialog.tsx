@@ -63,7 +63,7 @@ export function PackageEditDialog({ open, pkg, onClose, onUpdated }: PackageEdit
         item_name: itemName,
         scope,
         shared_with: scope === "shared" ? sharedWith : undefined,
-        phone: phone || undefined,
+        phone: phone,
       });
       onUpdated(updated);
       onClose();

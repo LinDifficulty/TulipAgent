@@ -59,12 +59,12 @@ export function GroupDialog({
       if (isEdit && editGroup) {
         await adminUpdateGroup(editGroup.id, {
           name: name.trim(),
-          description: desc.trim() || undefined,
+          description: desc.trim(),
         });
       } else {
         await adminCreateGroup({
           name: name.trim(),
-          description: desc.trim() || undefined,
+          description: desc.trim(),
         });
       }
       onSaved();

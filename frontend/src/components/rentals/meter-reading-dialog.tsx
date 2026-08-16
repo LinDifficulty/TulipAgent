@@ -84,7 +84,7 @@ export function MeterReadingDialog({ open, onClose, onCreated, onUpdated, editDa
           electricity_reading: elec,
           cold_water_reading: cold,
           hot_water_reading: hot,
-          notes: notes || undefined,
+          notes: notes,
         });
         onUpdated?.(result);
       } else {
@@ -93,7 +93,7 @@ export function MeterReadingDialog({ open, onClose, onCreated, onUpdated, editDa
           electricity_reading: elec,
           cold_water_reading: cold,
           hot_water_reading: hot,
-          notes: notes || undefined,
+          notes: notes,
         });
         onCreated?.(result);
       }

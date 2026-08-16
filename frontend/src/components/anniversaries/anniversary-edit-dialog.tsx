@@ -75,7 +75,7 @@ export function AnniversaryEditDialog({
       setError("");
       const data: Partial<AnniversaryData> = {
         title,
-        description: description || undefined,
+        description: description,
         date: anniversaryDate,
         repeat_rule: repeatRule,
         calendar_type: calendarType,

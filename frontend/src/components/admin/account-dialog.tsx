@@ -74,7 +74,7 @@ export function AccountDialog({
         await adminUpdateAccount(editAccount.id, {
           token: token.trim(),
           nickname: nickname.trim(),
-          phone: phone.trim() || null,
+          phone: phone.trim(),
           role,
           group_id: gid,
         });
@@ -83,7 +83,7 @@ export function AccountDialog({
         await adminCreateAccount({
           token: token.trim(),
           nickname: nickname.trim(),
-          phone: phone.trim() || null,
+          phone: phone.trim(),
           role,
           group_id: gid,
         });

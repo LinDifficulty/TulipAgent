@@ -54,7 +54,7 @@ export function UserMenu() {
     }
     const phoneTrimmed = phone.trim();
     if (phoneTrimmed !== (account?.phone || "")) {
-      payload.phone = phoneTrimmed || null;
+      payload.phone = phoneTrimmed;
     }
     if (token.trim() && token.trim() !== account?.token) {
       payload.token = token.trim();

@@ -1,13 +1,18 @@
 """共享功能测试 - 验证组内共享和个人待办的可见性"""
 import pytest
 from httpx import AsyncClient, ASGITransport
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from backend.app.database import Base, get_db
 from backend.app.main import app
 from backend.app.models.account import Account
 from backend.app.models.group import UserGroup
 from backend.app.models.todo import Todo
+
+# 与 conftest 相同的测试数据库 URL（同一文件，表结构由 conftest 的 autouse fixture 管理）
+TEST_DATABASE_URL = "sqlite+aiosqlite:///./data/sqlite/test.db"
+test_engine = create_async_engine(TEST_DATABASE_URL)
 
 
 @pytest.fixture
@@ -232,3 +237,204 @@ def test_agent_update_todo_has_scope_parameter():
     schema = update_todo.args_schema.model_json_schema()
     props = schema.get("properties", {})
     assert "scope" in props, f"update_todo 工具缺少 scope 参数, 当前参数: {list(props.keys())}"
+
+
+# 所有支持共享的 Agent 工具（创建/编辑）都应暴露 scope 和 shared_with 参数
+AGENT_SHARING_TOOLS = [
+    # 日程
+    ("create_event", ["scope", "shared_with"]),
+    ("update_event", ["scope", "shared_with"]),
+    # 工作任务
+    ("create_task", ["scope", "shared_with"]),
+    ("update_task", ["scope", "shared_with"]),
+    # 待办
+    ("add_todo", ["scope", "shared_with"]),
+    ("update_todo", ["scope", "shared_with"]),
+    # 快递
+    ("add_package", ["scope", "shared_with"]),
+    ("update_package", ["scope", "shared_with"]),
+    # 纪念日
+    ("add_anniversary", ["scope", "shared_with"]),
+    ("update_anniversary", ["scope", "shared_with"]),
+    # 购物清单
+    ("add_shopping_item", ["scope", "shared_with"]),
+    ("update_shopping_item", ["scope", "shared_with"]),
+    # 租房水电
+    ("add_meter_reading", ["scope", "shared_with"]),
+    ("update_meter_reading", ["scope", "shared_with"]),
+]
+
+
+@pytest.mark.parametrize("tool_name,required_params", AGENT_SHARING_TOOLS)
+def test_agent_tools_expose_sharing_params(tool_name, required_params):
+    """验证：所有支持共享模型的 Agent 工具都接受 scope/shared_with 参数"""
+    import backend.app.agent.tools as agent_tools
+
+    tool = getattr(agent_tools, tool_name)
+    schema = tool.args_schema.model_json_schema()
+    props = schema.get("properties", {})
+    for param in required_params:
+        assert param in props, f"{tool_name} 工具缺少 {param} 参数, 当前参数: {list(props.keys())}"
+
+
+# ==================== Agent 工具共享行为测试 ====================
+
+
+@pytest.fixture
+def agent_tool_context(monkeypatch):
+    """将 Agent 工具的数据库会话替换为测试引擎，并提供账户上下文切换"""
+    import backend.app.agent.tools as agent_tools
+    from backend.app.agent.context import current_account_id, current_group_id
+
+    def test_session_factory():
+        # 与生产环境 async_session_factory 保持一致（expire_on_commit=False）
+        return AsyncSession(test_engine, expire_on_commit=False)
+
+    monkeypatch.setattr(agent_tools, "async_session_factory", test_session_factory)
+
+    class ContextSwitcher:
+        """切换 agent 工具当前的账户/组上下文，退出时恢复"""
+
+        def set(self, account_id: str, group_id):
+            current_account_id.set(account_id)
+            current_group_id.set(group_id)
+
+        def reset(self):
+            # 注意：测试跑在独立 asyncio context 中，teardown 时无法 reset(token)，直接置 None
+            current_account_id.set(None)
+            current_group_id.set(None)
+
+    switcher = ContextSwitcher()
+    yield switcher
+    switcher.reset()
+
+
+@pytest.mark.asyncio
+async def test_agent_create_event_shared_by_default(setup_accounts, agent_tool_context):
+    """验证：Agent 工具 create_event 默认组内共享"""
+    from backend.app.agent.tools import create_event
+    from backend.app.models.event import Event
+
+    agent_tool_context.set("1", 1)
+
+    result = await create_event.ainvoke({"title": "组内共享事件", "start_time": "2026-08-20 10:00"})
+    assert "已创建事件" in result
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.scalar(select(Event).where(Event.title == "组内共享事件"))
+        assert event is not None
+        assert event.scope == "shared"
+        assert event.group_id == 1
+        assert event.shared_with is None
+
+
+@pytest.mark.asyncio
+async def test_agent_create_event_personal(setup_accounts, agent_tool_context):
+    """验证：Agent 工具 create_event 支持 personal 范围"""
+    from backend.app.agent.tools import create_event
+    from backend.app.models.event import Event
+
+    agent_tool_context.set("1", 1)
+
+    result = await create_event.ainvoke(
+        {"title": "个人事件", "start_time": "2026-08-20 10:00", "scope": "personal"}
+    )
+    assert "已创建事件" in result
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.scalar(select(Event).where(Event.title == "个人事件"))
+        assert event.scope == "personal"
+        assert event.group_id is None
+
+
+@pytest.mark.asyncio
+async def test_agent_create_event_shared_with_by_id(setup_accounts, agent_tool_context):
+    """验证：Agent 工具 create_event 支持指定成员共享（按ID）"""
+    from backend.app.agent.tools import create_event
+    from backend.app.models.event import Event
+
+    agent_tool_context.set("1", 1)
+
+    result = await create_event.ainvoke(
+        {"title": "指定共享事件", "start_time": "2026-08-20 10:00", "shared_with": "2"}
+    )
+    assert "已创建事件" in result
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.scalar(select(Event).where(Event.title == "指定共享事件"))
+        assert event.scope == "shared"
+        assert event.shared_with == '["2"]'
+        assert event.group_id is None  # 指定成员共享时不走组内共享
+
+
+@pytest.mark.asyncio
+async def test_agent_create_event_shared_with_by_nickname(setup_accounts, agent_tool_context):
+    """验证：Agent 工具 create_event 支持指定成员共享（按昵称）"""
+    from backend.app.agent.tools import create_event
+    from backend.app.models.event import Event
+
+    agent_tool_context.set("1", 1)
+
+    result = await create_event.ainvoke(
+        {"title": "昵称共享事件", "start_time": "2026-08-20 10:00", "shared_with": "用户2"}
+    )
+    assert "已创建事件" in result
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.scalar(select(Event).where(Event.title == "昵称共享事件"))
+        assert event.shared_with == '["2"]'
+
+
+@pytest.mark.asyncio
+async def test_agent_list_events_shows_group_shared(setup_accounts, agent_tool_context):
+    """验证：Agent 工具 list_events 能看到组内共享事件"""
+    from backend.app.agent.tools import create_event, list_events
+
+    # user1 创建组内共享事件
+    agent_tool_context.set("1", 1)
+    await create_event.ainvoke({"title": "明天开会", "start_time": "2026-08-20 10:00"})
+
+    # user2（同组）通过 list_events 应能看到
+    agent_tool_context.set("2", 1)
+    result = await list_events.ainvoke({"start_date": "2026-08-20", "end_date": "2026-08-20"})
+    assert "明天开会" in result, f"user2 应能看到组内共享事件，但结果为: {result}"
+
+
+@pytest.mark.asyncio
+async def test_agent_list_events_hides_personal(setup_accounts, agent_tool_context):
+    """验证：Agent 工具 list_events 看不到别人的个人事件"""
+    from backend.app.agent.tools import create_event, list_events
+
+    # user1 创建个人事件
+    agent_tool_context.set("1", 1)
+    await create_event.ainvoke(
+        {"title": "私密日程", "start_time": "2026-08-20 10:00", "scope": "personal"}
+    )
+
+    # user2（同组）不应看到
+    agent_tool_context.set("2", 1)
+    result = await list_events.ainvoke({"start_date": "2026-08-20", "end_date": "2026-08-20"})
+    assert "私密日程" not in result, f"user2 不应看到别人的个人事件，但结果为: {result}"
+
+
+@pytest.mark.asyncio
+async def test_agent_update_event_changes_scope(setup_accounts, agent_tool_context):
+    """验证：Agent 工具 update_event 可修改事件的共享范围"""
+    from backend.app.agent.tools import create_event, update_event
+    from backend.app.models.event import Event
+
+    agent_tool_context.set("1", 1)
+    await create_event.ainvoke({"title": "待转换事件", "start_time": "2026-08-20 10:00"})
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.scalar(select(Event).where(Event.title == "待转换事件"))
+        event_id = event.id
+
+    # 改为个人
+    result = await update_event.ainvoke({"event_id": event_id, "scope": "personal"})
+    assert "已更新" in result
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.get(Event, event_id)
+        assert event.scope == "personal"
+        assert event.group_id is None

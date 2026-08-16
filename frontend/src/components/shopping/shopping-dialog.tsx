@@ -86,7 +86,7 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
       if (isEdit && editItem?.id) {
         const updated = await updateShoppingItem(editItem.id, {
           name,
-          notes: notes || undefined,
+          notes: notes,
           category,
           scope,
           shared_with: scope === "shared" ? sharedWith : undefined,
@@ -95,7 +95,7 @@ export function ShoppingDialog({ open, onClose, onCreated, onUpdated, editItem }
       } else {
         const created = await createShoppingItem({
           name,
-          notes: notes || undefined,
+          notes: notes,
           category,
           scope,
           shared_with: scope === "shared" ? sharedWith : undefined,
