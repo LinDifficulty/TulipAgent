@@ -10,7 +10,10 @@ dependencies = [
     "uvicorn[standard]>=0.32.0",
     "websockets>=13.0",
     # 数据库
-    "sqlalchemy>=2.0.0",
+    # 注意：Docker 镜像用 pip 重新解析依赖（不读 uv.lock），SQLAlchemy 2.1 起
+    # greenlet 只随 [asyncio] extra 安装，缺了它 import sqlalchemy.ext.asyncio
+    # 会直接 ImportError，容器起不来。这里显式带 extra 并锁在 2.0.x。
+    "sqlalchemy[asyncio]>=2.0.0,<2.1",
     "aiosqlite>=0.20.0",
     # LangChain 生态
     "langchain-community>=0.4.2",
