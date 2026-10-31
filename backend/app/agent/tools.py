@@ -1358,8 +1358,7 @@ class ShoppingToolInput(BaseModel):
     action: Literal["add", "list", "update", "toggle", "delete"] = Field(description="操作类型")
     item_id: Optional[int] = Field(None, description="清单项ID（update/toggle/delete 时必填）")
     name: Optional[str] = Field(None, description="物品名称（add 时必填）")
-    quantity: Optional[str] = Field(None, description="数量/规格（可选，如'2个'、'500g'）")
-    notes: Optional[str] = Field(None, description="备注（可选）")
+    notes: Optional[str] = Field(None, description="备注（可选；数量/规格也写这里，如'3个'、'500g'）")
     category: Optional[str] = Field(None, description="分类（online: 网购, offline: 线下，默认offline）")
     purchased: Optional[bool] = Field(None, description="是否查询已购买的项目（list 用，默认False显示未购买）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
@@ -1371,7 +1370,6 @@ async def shopping_tool(
     action: str,
     item_id: Optional[int] = None,
     name: Optional[str] = None,
-    quantity: Optional[str] = None,
     notes: Optional[str] = None,
     category: Optional[str] = None,
     purchased: Optional[bool] = None,
@@ -1389,7 +1387,6 @@ async def shopping_tool(
             shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
             item = ShoppingItem(
                 name=name,
-                quantity=quantity,
                 notes=notes,
                 category=category if category is not None else "offline",
                 scope=scope if scope is not None else "shared",
@@ -1401,7 +1398,7 @@ async def shopping_tool(
             await session.commit()
 
             cat_emoji = "🛒" if item.category == "online" else "🏪"
-            return f"{cat_emoji} 已添加购物清单「{name}」{'(' + quantity + ')' if quantity else ''}"
+            return f"{cat_emoji} 已添加购物清单「{name}」{'(' + notes + ')' if notes else ''}"
 
     if action == "list":
         show_purchased = bool(purchased)
@@ -1426,9 +1423,8 @@ async def shopping_tool(
             lines = [f"{label}："]
             for item in items:
                 cat = "🛒" if item.category == "online" else "🏪"
-                qty = f" ({item.quantity})" if item.quantity else ""
                 note = f" — {item.notes}" if item.notes else ""
-                lines.append(f"  {cat} [{item.id}] {item.name}{qty}{note}")
+                lines.append(f"  {cat} [{item.id}] {item.name}{note}")
             return "\n".join(lines)
 
     if action == "update":
@@ -1444,8 +1440,6 @@ async def shopping_tool(
 
             if name is not None:
                 item.name = name
-            if quantity is not None:
-                item.quantity = quantity
             if notes is not None:
                 item.notes = notes
             if category is not None:

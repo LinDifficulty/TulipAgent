@@ -443,3 +443,43 @@ async def test_agent_update_event_changes_scope(setup_accounts, agent_tool_conte
         event = await session.get(Event, event_id)
         assert event.scope == "personal"
         assert event.group_id is None
+
+
+# ==================== 购物清单 Agent 工具回归测试 ====================
+
+
+@pytest.mark.asyncio
+async def test_agent_shopping_add_list_update(setup_accounts, agent_tool_context):
+    """回归：shopping_tool 的 add/list/update 不能传模型上已不存在的字段
+
+    历史 bug：ShoppingItem 删掉 quantity 字段后，工具仍往构造函数传 quantity，
+    导致任何一次「添加到购物清单」都抛 TypeError。
+    """
+    from backend.app.agent.tools import shopping_tool
+    from backend.app.models.shopping import ShoppingItem
+
+    agent_tool_context.set("1", 1)
+
+    result = await shopping_tool.ainvoke(
+        {"action": "add", "name": "番茄", "notes": "3个"}
+    )
+    assert "已添加购物清单" in result
+
+    async with AsyncSession(test_engine) as session:
+        item = await session.scalar(select(ShoppingItem).where(ShoppingItem.name == "番茄"))
+        assert item is not None
+        assert item.notes == "3个"
+        item_id = item.id
+
+    listed = await shopping_tool.ainvoke({"action": "list"})
+    assert "番茄" in listed
+    assert "3个" in listed
+
+    updated = await shopping_tool.ainvoke(
+        {"action": "update", "item_id": item_id, "notes": "5个"}
+    )
+    assert "已更新" in updated
+
+    async with AsyncSession(test_engine) as session:
+        item = await session.get(ShoppingItem, item_id)
+        assert item.notes == "5个"
