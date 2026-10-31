@@ -229,39 +229,32 @@ async def test_update_scope_personal_to_shared(client_with_auth: AsyncClient, se
 # ==================== Agent 工具代码验证 ====================
 
 
-def test_agent_update_todo_has_scope_parameter():
-    """验证：Agent 工具 update_todo 接受 scope 参数"""
-    from backend.app.agent.tools import update_todo
+def test_agent_todo_tool_has_scope_parameter():
+    """验证：Agent 工具 todo_tool 接受 scope 参数"""
+    from backend.app.agent.tools import todo_tool
 
     # LangChain @tool wraps the function; check the tool's args schema
-    schema = update_todo.args_schema.model_json_schema()
+    schema = todo_tool.args_schema.model_json_schema()
     props = schema.get("properties", {})
-    assert "scope" in props, f"update_todo 工具缺少 scope 参数, 当前参数: {list(props.keys())}"
+    assert "scope" in props, f"todo_tool 工具缺少 scope 参数, 当前参数: {list(props.keys())}"
 
 
-# 所有支持共享的 Agent 工具（创建/编辑）都应暴露 scope 和 shared_with 参数
+# 所有支持共享的领域分发器工具都应暴露 scope 和 shared_with 参数
 AGENT_SHARING_TOOLS = [
     # 日程
-    ("create_event", ["scope", "shared_with"]),
-    ("update_event", ["scope", "shared_with"]),
+    ("schedule_tool", ["scope", "shared_with"]),
     # 工作任务
-    ("create_task", ["scope", "shared_with"]),
-    ("update_task", ["scope", "shared_with"]),
+    ("task_tool", ["scope", "shared_with"]),
     # 待办
-    ("add_todo", ["scope", "shared_with"]),
-    ("update_todo", ["scope", "shared_with"]),
+    ("todo_tool", ["scope", "shared_with"]),
     # 快递
-    ("add_package", ["scope", "shared_with"]),
-    ("update_package", ["scope", "shared_with"]),
+    ("package_tool", ["scope", "shared_with"]),
     # 纪念日
-    ("add_anniversary", ["scope", "shared_with"]),
-    ("update_anniversary", ["scope", "shared_with"]),
+    ("anniversary_tool", ["scope", "shared_with"]),
     # 购物清单
-    ("add_shopping_item", ["scope", "shared_with"]),
-    ("update_shopping_item", ["scope", "shared_with"]),
+    ("shopping_tool", ["scope", "shared_with"]),
     # 租房水电
-    ("add_meter_reading", ["scope", "shared_with"]),
-    ("update_meter_reading", ["scope", "shared_with"]),
+    ("rental_tool", ["scope", "shared_with"]),
 ]
 
 
@@ -311,13 +304,15 @@ def agent_tool_context(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_agent_create_event_shared_by_default(setup_accounts, agent_tool_context):
-    """验证：Agent 工具 create_event 默认组内共享"""
-    from backend.app.agent.tools import create_event
+    """验证：Agent 工具 schedule_tool(create) 默认组内共享"""
+    from backend.app.agent.tools import schedule_tool
     from backend.app.models.event import Event
 
     agent_tool_context.set("1", 1)
 
-    result = await create_event.ainvoke({"title": "组内共享事件", "start_time": "2026-08-20 10:00"})
+    result = await schedule_tool.ainvoke(
+        {"action": "create", "title": "组内共享事件", "start_time": "2026-08-20 10:00"}
+    )
     assert "已创建事件" in result
 
     async with AsyncSession(test_engine) as session:
@@ -330,14 +325,14 @@ async def test_agent_create_event_shared_by_default(setup_accounts, agent_tool_c
 
 @pytest.mark.asyncio
 async def test_agent_create_event_personal(setup_accounts, agent_tool_context):
-    """验证：Agent 工具 create_event 支持 personal 范围"""
-    from backend.app.agent.tools import create_event
+    """验证：Agent 工具 schedule_tool(create) 支持 personal 范围"""
+    from backend.app.agent.tools import schedule_tool
     from backend.app.models.event import Event
 
     agent_tool_context.set("1", 1)
 
-    result = await create_event.ainvoke(
-        {"title": "个人事件", "start_time": "2026-08-20 10:00", "scope": "personal"}
+    result = await schedule_tool.ainvoke(
+        {"action": "create", "title": "个人事件", "start_time": "2026-08-20 10:00", "scope": "personal"}
     )
     assert "已创建事件" in result
 
@@ -349,14 +344,14 @@ async def test_agent_create_event_personal(setup_accounts, agent_tool_context):
 
 @pytest.mark.asyncio
 async def test_agent_create_event_shared_with_by_id(setup_accounts, agent_tool_context):
-    """验证：Agent 工具 create_event 支持指定成员共享（按ID）"""
-    from backend.app.agent.tools import create_event
+    """验证：Agent 工具 schedule_tool(create) 支持指定成员共享（按ID）"""
+    from backend.app.agent.tools import schedule_tool
     from backend.app.models.event import Event
 
     agent_tool_context.set("1", 1)
 
-    result = await create_event.ainvoke(
-        {"title": "指定共享事件", "start_time": "2026-08-20 10:00", "shared_with": "2"}
+    result = await schedule_tool.ainvoke(
+        {"action": "create", "title": "指定共享事件", "start_time": "2026-08-20 10:00", "shared_with": "2"}
     )
     assert "已创建事件" in result
 
@@ -369,14 +364,14 @@ async def test_agent_create_event_shared_with_by_id(setup_accounts, agent_tool_c
 
 @pytest.mark.asyncio
 async def test_agent_create_event_shared_with_by_nickname(setup_accounts, agent_tool_context):
-    """验证：Agent 工具 create_event 支持指定成员共享（按昵称）"""
-    from backend.app.agent.tools import create_event
+    """验证：Agent 工具 schedule_tool(create) 支持指定成员共享（按昵称）"""
+    from backend.app.agent.tools import schedule_tool
     from backend.app.models.event import Event
 
     agent_tool_context.set("1", 1)
 
-    result = await create_event.ainvoke(
-        {"title": "昵称共享事件", "start_time": "2026-08-20 10:00", "shared_with": "用户2"}
+    result = await schedule_tool.ainvoke(
+        {"action": "create", "title": "昵称共享事件", "start_time": "2026-08-20 10:00", "shared_with": "用户2"}
     )
     assert "已创建事件" in result
 
@@ -387,51 +382,59 @@ async def test_agent_create_event_shared_with_by_nickname(setup_accounts, agent_
 
 @pytest.mark.asyncio
 async def test_agent_list_events_shows_group_shared(setup_accounts, agent_tool_context):
-    """验证：Agent 工具 list_events 能看到组内共享事件"""
-    from backend.app.agent.tools import create_event, list_events
+    """验证：Agent 工具 schedule_tool(list) 能看到组内共享事件"""
+    from backend.app.agent.tools import schedule_tool
 
     # user1 创建组内共享事件
     agent_tool_context.set("1", 1)
-    await create_event.ainvoke({"title": "明天开会", "start_time": "2026-08-20 10:00"})
+    await schedule_tool.ainvoke(
+        {"action": "create", "title": "明天开会", "start_time": "2026-08-20 10:00"}
+    )
 
-    # user2（同组）通过 list_events 应能看到
+    # user2（同组）通过 list 应能看到
     agent_tool_context.set("2", 1)
-    result = await list_events.ainvoke({"start_date": "2026-08-20", "end_date": "2026-08-20"})
+    result = await schedule_tool.ainvoke(
+        {"action": "list", "start_date": "2026-08-20", "end_date": "2026-08-20"}
+    )
     assert "明天开会" in result, f"user2 应能看到组内共享事件，但结果为: {result}"
 
 
 @pytest.mark.asyncio
 async def test_agent_list_events_hides_personal(setup_accounts, agent_tool_context):
-    """验证：Agent 工具 list_events 看不到别人的个人事件"""
-    from backend.app.agent.tools import create_event, list_events
+    """验证：Agent 工具 schedule_tool(list) 看不到别人的个人事件"""
+    from backend.app.agent.tools import schedule_tool
 
     # user1 创建个人事件
     agent_tool_context.set("1", 1)
-    await create_event.ainvoke(
-        {"title": "私密日程", "start_time": "2026-08-20 10:00", "scope": "personal"}
+    await schedule_tool.ainvoke(
+        {"action": "create", "title": "私密日程", "start_time": "2026-08-20 10:00", "scope": "personal"}
     )
 
     # user2（同组）不应看到
     agent_tool_context.set("2", 1)
-    result = await list_events.ainvoke({"start_date": "2026-08-20", "end_date": "2026-08-20"})
+    result = await schedule_tool.ainvoke(
+        {"action": "list", "start_date": "2026-08-20", "end_date": "2026-08-20"}
+    )
     assert "私密日程" not in result, f"user2 不应看到别人的个人事件，但结果为: {result}"
 
 
 @pytest.mark.asyncio
 async def test_agent_update_event_changes_scope(setup_accounts, agent_tool_context):
-    """验证：Agent 工具 update_event 可修改事件的共享范围"""
-    from backend.app.agent.tools import create_event, update_event
+    """验证：Agent 工具 schedule_tool(update) 可修改事件的共享范围"""
+    from backend.app.agent.tools import schedule_tool
     from backend.app.models.event import Event
 
     agent_tool_context.set("1", 1)
-    await create_event.ainvoke({"title": "待转换事件", "start_time": "2026-08-20 10:00"})
+    await schedule_tool.ainvoke(
+        {"action": "create", "title": "待转换事件", "start_time": "2026-08-20 10:00"}
+    )
 
     async with AsyncSession(test_engine) as session:
         event = await session.scalar(select(Event).where(Event.title == "待转换事件"))
         event_id = event.id
 
     # 改为个人
-    result = await update_event.ainvoke({"event_id": event_id, "scope": "personal"})
+    result = await schedule_tool.ainvoke({"action": "update", "event_id": event_id, "scope": "personal"})
     assert "已更新" in result
 
     async with AsyncSession(test_engine) as session:

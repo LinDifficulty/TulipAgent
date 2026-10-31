@@ -60,3 +60,19 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
         yield client
 
     app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def auth_headers(db_session: AsyncSession) -> dict[str, str]:
+    """创建测试账户并返回其认证头。
+
+    早期测试（test_events/test_todos/test_chat）写于 token 认证引入之前，
+    而默认管理员只在 FastAPI lifespan 中创建（ASGITransport 不触发），
+    故需手动向测试库写入账户。
+    """
+    from backend.app.models.account import Account
+
+    account = Account(id=1, token="test_token", nickname="测试用户", role="admin", group_id=None)
+    db_session.add(account)
+    await db_session.commit()
+    return {"Authorization": "Bearer test_token"}

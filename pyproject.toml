@@ -24,6 +24,8 @@ dependencies = [
     "pydantic-settings>=2.6.0",
     "httpx>=0.28.0",
     "python-multipart>=0.0.32",
+    "langgraph-checkpoint-sqlite>=3.1.2",
+    "tiktoken>=0.13.0",
 ]
 
 [project.optional-dependencies]

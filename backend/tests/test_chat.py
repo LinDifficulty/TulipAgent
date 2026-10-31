@@ -14,9 +14,9 @@ async def test_get_welcome_message(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_list_sessions(client: AsyncClient):
+async def test_list_sessions(client: AsyncClient, auth_headers: dict):
     """测试获取会话列表"""
-    response = await client.get("/api/chat/sessions")
+    response = await client.get("/api/chat/sessions", headers=auth_headers)
     assert response.status_code == 200
     data = response.json()
     assert "sessions" in data

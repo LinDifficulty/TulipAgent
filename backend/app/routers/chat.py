@@ -1,11 +1,12 @@
 """聊天 API 路由"""
 import asyncio
+import logging
 import time
 import uuid
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from langchain_core.messages import HumanMessage, AIMessage
-from sqlalchemy import select, func, desc
+from sqlalchemy import select
 
 from ..agent.graph import get_agent_graph
 from ..agent.prompts import WELCOME_MESSAGE
@@ -14,6 +15,8 @@ from ..models.account import Account
 from ..models.conversation import Conversation
 from ..database import async_session_factory
 from ..auth import get_current_account
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -135,12 +138,22 @@ async def send_message(
     current_is_admin.set(account.role == "admin")
 
     # 调用 Agent（传递账户信息用于组过滤）
-    result = await agent.ainvoke({
-        "messages": history,
-        "user_id": str(account.id),
-        "account_id": str(account.id),
-        "group_id": account.group_id,
-    })
+    try:
+        result = await agent.ainvoke({
+            "messages": history,
+            "user_id": str(account.id),
+            "account_id": str(account.id),
+            "group_id": account.group_id,
+        })
+    except Exception:
+        # 失败时回滚刚追加的用户消息，避免污染会话历史
+        logger.exception(f"Agent 调用失败 (account_id={account.id})")
+        history.pop()
+        return ChatResponse(
+            response="抱歉主人，我刚才开小差了 😵 可能是网络波动或服务繁忙，请稍后再试一次~",
+            session_id=session_id,
+            tool_calls=[],
+        )
 
     # 提取响应
     response_message = result["messages"][-1]
@@ -292,103 +305,3 @@ async def get_conversation(
             for row in rows
         ],
     }
-
-
-# WebSocket 连接管理
-class ConnectionManager:
-    """WebSocket 连接管理器"""
-    def __init__(self):
-        self.active_connections: dict[str, WebSocket] = {}
-
-    async def connect(self, websocket: WebSocket, user_id: str):
-        await websocket.accept()
-        self.active_connections[user_id] = websocket
-
-    def disconnect(self, user_id: str):
-        if user_id in self.active_connections:
-            del self.active_connections[user_id]
-
-    async def send_message(self, message: str, user_id: str):
-        if user_id in self.active_connections:
-            await self.active_connections[user_id].send_json(message)
-
-
-manager = ConnectionManager()
-
-
-@router.websocket("/ws/{user_id}")
-async def websocket_chat(websocket: WebSocket, user_id: str, token: str = ""):
-    """WebSocket 实时聊天（需提供 token 认证）"""
-    # Token 认证：验证 Bearer token
-    from ..database import async_session_factory
-    from ..models.account import Account
-    from sqlalchemy import select
-
-    ws_group_id = None
-    ws_is_admin = False
-    async with async_session_factory() as db:
-        result = await db.execute(select(Account).where(Account.token == token))
-        account = result.scalar_one_or_none()
-        if not account or not account.is_active:
-            await websocket.close(code=4001, reason="无效的认证令牌")
-            return
-        if str(account.id) != user_id:
-            await websocket.close(code=4003, reason="令牌与用户不匹配")
-            return
-        ws_group_id = account.group_id
-        ws_is_admin = account.role == "admin"
-
-    await manager.connect(websocket, user_id)
-    session_id = str(uuid.uuid4())
-
-    try:
-        # 发送欢迎消息
-        await websocket.send_json({
-            "type": "welcome",
-            "message": WELCOME_MESSAGE,
-            "session_id": session_id,
-        })
-
-        while True:
-            # 接收消息
-            data = await websocket.receive_json()
-            message = data.get("message", "")
-
-            if not message:
-                continue
-
-            # 处理消息
-            history = await sessions.get(session_id)
-            if history is None:
-                history = await sessions.create(session_id)
-
-            history.append(HumanMessage(content=message))
-
-            # 调用 Agent
-            agent = get_agent_graph()
-            current_account_id.set(user_id)
-            current_group_id.set(ws_group_id)
-            current_is_admin.set(ws_is_admin)
-            result = await agent.ainvoke({
-                "messages": history,
-                "user_id": user_id,
-                "account_id": user_id,
-                "group_id": ws_group_id,
-            })
-
-            # 提取响应
-            response_message = result["messages"][-1]
-            response_text = response_message.content
-
-            # 更新会话历史
-            await sessions.update(session_id, result["messages"])
-
-            # 发送响应
-            await websocket.send_json({
-                "type": "message",
-                "response": response_text,
-                "session_id": session_id,
-            })
-
-    except WebSocketDisconnect:
-        manager.disconnect(user_id)

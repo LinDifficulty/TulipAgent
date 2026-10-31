@@ -4,15 +4,22 @@ from typing import Annotated, Sequence, TypedDict
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode
+from sqlalchemy import select, or_
 
-from ..config import get_settings
 from ..database import async_session_factory
+from ..models.account import Account
 from ..models.memory import Memory
 from .tools import get_all_tools
 from .prompts import get_system_prompt
 from .llm_factory import get_llm
+from .memory_utils import score_memory_relevance
 
 logger = logging.getLogger(__name__)
+
+# 记忆注入参数
+MAX_MEMORY_CONTEXT = 10        # 最多注入的上下文记忆条数
+MIN_RELEVANCE_SCORE = 0.05     # 相关记忆最低分（满分 1.0），低于则视为无关
+FALLBACK_MEMORY_COUNT = 5      # 无相关命中时退回最近 N 条
 
 
 # Agent 状态
@@ -24,6 +31,83 @@ class AgentState(TypedDict):
     group_id: int | None
 
 
+async def _get_user_nickname(account_id: str) -> str:
+    """从数据库获取账户昵称。
+
+    修复：原实现用 settings.USERS.get(account_id) 查静态配置，
+    而 USERS 的键与 account_id 不一致，昵称从未生效。
+    """
+    try:
+        async with async_session_factory() as session:
+            account = await session.get(Account, int(account_id))
+            if account and account.nickname:
+                return account.nickname
+    except Exception:
+        logger.warning("Failed to load account nickname, using default", exc_info=True)
+    return "用户"
+
+
+def _last_user_message(messages: Sequence[BaseMessage]) -> str:
+    """取最近一条用户消息内容，用于记忆相关性评分"""
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage) and not getattr(msg, "tool_calls", None):
+            return str(msg.content or "")
+    return ""
+
+
+async def _get_memory_context(account_id: str, group_id: int | None, user_message: str) -> str:
+    """按相关性加载长期记忆，注入系统提示。
+
+    修复：原实现始终取最新 20 条注入，无关记忆浪费 token 且可能误导回答。
+    现在用字符 n-gram 重叠度对最新 200 条评分，取 top 相关记忆；
+    无命中时退回最近几条，保证长期记忆仍可用。
+    """
+    try:
+        account_id_int = int(account_id) if account_id and account_id.isdigit() else None
+        stmt = select(Memory)
+        if group_id is not None:
+            stmt = stmt.where(or_(
+                Memory.group_id == group_id,
+                Memory.account_id == account_id_int,
+            ))
+        elif account_id_int is not None:
+            stmt = stmt.where(Memory.account_id == account_id_int)
+        stmt = stmt.order_by(Memory.created_at.desc()).limit(200)
+
+        async with async_session_factory() as session:
+            result = await session.execute(stmt)
+            memories = result.scalars().all()
+
+        if not memories:
+            return ""
+
+        scored = [
+            (score_memory_relevance(user_message, m.content or "", m.keywords), m)
+            for m in memories
+        ]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        top_memories = [m for s, m in scored[:MAX_MEMORY_CONTEXT] if s >= MIN_RELEVANCE_SCORE]
+
+        if not top_memories:
+            # 稳定排序下同分保持时间新→旧，取最近几条即可
+            top_memories = memories[:FALLBACK_MEMORY_COUNT]
+
+        category_labels = {
+            "user_fact": "用户偏好/事实",
+            "important_date": "重要日期",
+            "decision": "决定",
+            "habit": "习惯",
+        }
+        lines = ["## 你记住的重要信息"]
+        for m in top_memories:
+            label = category_labels.get(m.category, "其他")
+            lines.append(f"- [{label}] {m.content}")
+        return "\n".join(lines)
+    except Exception:
+        logger.warning("Failed to load memories for context, continuing without them", exc_info=True)
+        return ""
+
+
 def create_agent_graph():
     """创建 Agent 图"""
     # 获取工具
@@ -33,8 +117,8 @@ def create_agent_graph():
     llm = get_llm()
     llm_with_tools = llm.bind_tools(tools)
 
-    # 工具节点
-    tool_node = ToolNode(tools)
+    # 工具节点：工具异常转为错误消息反馈给 LLM，避免单次工具失败中断整轮对话
+    tool_node = ToolNode(tools, handle_tool_errors=True)
 
     # 定义节点函数
     async def agent_node(state: AgentState):
@@ -43,44 +127,12 @@ def create_agent_graph():
         account_id = state.get("account_id", state.get("user_id", ""))
         group_id = state.get("group_id")
 
-        # 获取用户信息（使用 account_id）
-        settings = get_settings()
-        user_info = settings.USERS.get(account_id, {})
-        user_name = user_info.get("name", "用户")
+        # 用户昵称（来自数据库 Account.nickname）
+        user_name = await _get_user_nickname(account_id)
 
-        # 获取长期记忆
-        memory_context = ""
-        try:
-            async with async_session_factory() as session:
-                from sqlalchemy import select, or_
-                # 将 state 中的字符串 account_id 转为 int
-                account_id_int = int(account_id) if account_id and account_id.isdigit() else None
-                stmt = select(Memory)
-                if group_id is not None:
-                    stmt = stmt.where(or_(
-                        Memory.group_id == group_id,
-                        Memory.account_id == account_id_int,
-                    ))
-                elif account_id_int is not None:
-                    stmt = stmt.where(Memory.account_id == account_id_int)
-                stmt = stmt.order_by(Memory.created_at.desc()).limit(20)
-                result = await session.execute(stmt)
-                memories = result.scalars().all()
-
-                if memories:
-                    category_labels = {
-                        "user_fact": "用户偏好/事实",
-                        "important_date": "重要日期",
-                        "decision": "决定",
-                        "habit": "习惯",
-                    }
-                    lines = ["## 你记住的重要信息"]
-                    for m in memories:
-                        label = category_labels.get(m.category, "其他")
-                        lines.append(f"- [{label}] {m.content}")
-                    memory_context = "\n".join(lines)
-        except Exception:
-            logger.warning("Failed to load memories for context, continuing without them", exc_info=True)
+        # 长期记忆（按与最近一条用户消息的相关性筛选）
+        user_message = _last_user_message(messages)
+        memory_context = await _get_memory_context(account_id, group_id, user_message)
 
         # 构建系统提示
         system_prompt = get_system_prompt(

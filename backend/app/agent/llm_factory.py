@@ -56,6 +56,8 @@ def create_openai_llm(settings, **kwargs) -> BaseChatModel:
         max_tokens=kwargs.get("max_tokens", settings.LLM_MAX_TOKENS),
         openai_api_key=kwargs.get("api_key", settings.OPENAI_API_KEY),
         openai_api_base=kwargs.get("base_url", settings.OPENAI_BASE_URL),
+        timeout=kwargs.get("timeout", 60),
+        max_retries=kwargs.get("max_retries", 2),
     )
 
 
@@ -82,6 +84,8 @@ def create_deepseek_llm(settings, **kwargs) -> BaseChatModel:
         max_tokens=kwargs.get("max_tokens", settings.LLM_MAX_TOKENS),
         openai_api_key=api_key,
         openai_api_base=base_url,
+        timeout=kwargs.get("timeout", 60),
+        max_retries=kwargs.get("max_retries", 2),
     )
 
 

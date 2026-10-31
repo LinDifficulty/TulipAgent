@@ -188,7 +188,7 @@ npm run lint
 #### 聊天
 - `POST /api/chat/send` - 发送消息
 - `GET /api/chat/welcome` - 获取欢迎消息
-- `WebSocket /api/chat/ws/{user_id}` - 实时聊天
+- `GET /api/chat/conversations` - 获取会话历史列表
 
 #### 日程
 - `POST /api/events/` - 创建事件

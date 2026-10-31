@@ -54,20 +54,29 @@ The core AI agent uses **LangGraph** with a two-node graph pattern:
 
 **AgentState** (`graph.py`): TypedDict with `messages`, `user_id`, `account_id`, `group_id`.
 
+The `agent` node loads the account nickname from the `accounts` table and injects long-term memories ranked against the latest user message by `memory_utils.score_memory_relevance` (char n-gram overlap, falling back to the 5 most recent). `ToolNode` is created with `handle_tool_errors=True` so a failing tool becomes an error message for the LLM instead of aborting the turn.
+
 **LLM Factory** (`llm_factory.py`): Registry-pattern factory supporting `openai`, `deepseek`, and `ollama` providers. Provider is selected via `LLM_PROVIDER` env var. DeepSeek uses the OpenAI-compatible API via `langchain_openai.ChatOpenAI`.
 
-**Prompts** (`prompts.py`): System prompt with personality and capability descriptions. Uses `{user_info}` and `{current_date}` placeholders. Includes a `WELCOME_MESSAGE` for new sessions.
+**Prompts** (`prompts.py`): System prompt with personality and capability descriptions. Uses `{user_info}`, `{current_date}`, and `{memory_context}` placeholders. Includes a `WELCOME_MESSAGE` for new sessions.
 
 **Context** (`context.py`): Uses Python `contextvars` (`current_account_id`, `current_group_id`) to pass account info from the chat router to tools. Set before invoking the agent graph.
 
-**Tools** (`tools.py`): All tools are `@tool`-decorated async functions that directly open their own DB sessions via `async_session_factory` (not injected). Tools use context vars for group-based data isolation.
+**Tools** (`tools.py`): Domain dispatcher pattern — one `@tool`-decorated async tool per domain with an `action` parameter, registered in `get_all_tools()`. Each tool directly opens its own DB session via `async_session_factory` (not injected) and reads account context via `contextvars` for group-based data isolation.
 
-Available tools:
-- Schedule: `create_event`, `list_events`, `delete_event`
-- Todos: `add_todo`, `list_todos`, `complete_todo`, `delete_todo`
-- Packages: `add_package`, `list_packages`, `refresh_package`, `update_package`, `delete_package`
-- Anniversaries: `add_anniversary`, `list_anniversaries`, `delete_anniversary`
+Available dispatchers:
+- Schedule: `schedule_tool` (create/list/update/delete)
+- Todos: `todo_tool` (add/list/update/complete/restore/delete)
+- Packages: `package_tool` (add/list/refresh/update/delete)
+- Anniversaries: `anniversary_tool` (add/list/update/delete)
+- Work logs: `work_log_tool` (add/list/summarize)
+- Work tasks: `task_tool` (create/list/update/delete/archive/restore)
+- Rental utilities: `rental_tool` (add_reading/list_readings/summary/update_reading/delete_reading)
+- Shopping: `shopping_tool` (add/list/update/toggle/delete)
+- Memories: `memory_tool` (save/recall/delete)
 - Utilities: `get_current_time`, `calculate`
+
+Permission policy: edit/delete = creator or admin (`can_modify_item`); complete/toggle/refresh = admin or anyone with access (`can_access_item`).
 
 ### Auth System (backend/app/auth.py, backend/app/routers/auth.py)
 
@@ -99,11 +108,11 @@ Integration with **Kuaidi100 API** for express delivery tracking.
 
 ### Scheduler (backend/app/services/scheduler.py)
 
-**APScheduler** (`AsyncIOScheduler`) auto-refreshes all non-delivered packages every 2 hours. Started/stopped via the FastAPI lifespan.
+**APScheduler** (`AsyncIOScheduler`) auto-refreshes all non-delivered packages every 60 minutes. Started/stopped via the FastAPI lifespan.
 
 ### API Routes (backend/app/routers/)
 
-- `chat.py`: POST `/api/chat/send` (REST, auth required) + WebSocket `/api/chat/ws/{user_id}`. Sessions stored in-memory dict (not persisted). Sets `contextvars` before agent invocation.
+- `chat.py`: POST `/api/chat/send` (REST, auth required). Sessions stored in-memory dict (not persisted). Sets `contextvars` before agent invocation; agent failures return a friendly fallback reply.
 - `events.py`: CRUD for schedule events (auth required, group-scoped)
 - `todos.py`: CRUD for todo items + complete endpoint (auth required, group-scoped)
 - `packages.py`: CRUD for packages at `/api/packages/` + refresh endpoint (auth required, group-scoped). Includes `/test-config` for debugging Kuaidi100 API.

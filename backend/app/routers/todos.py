@@ -233,6 +233,7 @@ async def delete_todo(
     if not can_modify_item(todo, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权删除此待办")
 
+    title = todo.title  # commit 前取出，避免 expire_on_commit=True 的会话触发惰性加载
     todo.deleted = True
     await db.commit()
-    return {"status": "ok", "message": f"已删除「{todo.title}」"}
+    return {"status": "ok", "message": f"已删除「{title}」"}
