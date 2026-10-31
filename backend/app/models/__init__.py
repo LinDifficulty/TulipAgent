@@ -12,9 +12,11 @@ from .memory import Memory
 from .rental import MeterReading
 from .task import Task
 from .shopping import ShoppingItem
+from .dish import Dish
+from .dish_order import DishOrder, DishOrderItem
 
 __all__ = [
     "User", "Event", "Todo", "Package", "Conversation",
     "UserGroup", "Account", "Anniversary", "WorkLog", "Memory",
-    "MeterReading", "Task", "ShoppingItem",
+    "MeterReading", "Task", "ShoppingItem", "Dish", "DishOrder", "DishOrderItem",
 ]

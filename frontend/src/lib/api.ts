@@ -1,4 +1,6 @@
-﻿const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+﻿import { API_BASE } from "./api-base";
+
+// 后端地址见 lib/api-base.ts（统一供 api.ts 与 auth-context 使用）
 
 // 获取存储的 token
 function getToken(): string | null {
@@ -1121,4 +1123,354 @@ export async function deleteShoppingItem(id: number): Promise<void> {
     method: "DELETE",
     headers: authHeaders(),
   });
+}
+
+// ==================== 家庭小馆 API ====================
+
+function menuApiError(err: unknown, fallback: string): string {
+  const detail = (err as { detail?: unknown })?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0] as { msg?: unknown };
+    if (typeof first?.msg === "string") return first.msg;
+  }
+  return fallback;
+}
+
+/** 把后端返回的相对图片地址补全为可访问的完整地址 */
+export function menuFileUrl(url?: string | null): string {
+  if (!url) return "";
+  if (/^https?:\/\//.test(url)) return url;
+  return `${API_BASE}${url}`;
+}
+
+export interface DishIngredient {
+  name: string;
+  amount?: string | null;
+}
+
+export interface DishData {
+  id: number;
+  name: string;
+  category: string;
+  description?: string | null;
+  image_url?: string | null;
+  ingredients: DishIngredient[];
+  tags: string[];
+  available: boolean;
+  scope: string;
+  shared_with?: string[];
+  created_by: string;
+  group_id?: number | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface DishInput {
+  name: string;
+  category?: string;
+  description?: string | null;
+  image_url?: string | null;
+  ingredients?: DishIngredient[];
+  tags?: string[];
+  available?: boolean;
+  scope?: string;
+  shared_with?: string[];
+}
+
+export interface DishUpdateInput {
+  name?: string;
+  category?: string;
+  description?: string | null;
+  image_url?: string | null;
+  ingredients?: DishIngredient[];
+  tags?: string[];
+  available?: boolean;
+  scope?: string;
+  shared_with?: string[] | null;
+}
+
+export async function getDishes(params?: {
+  category?: string;
+  keyword?: string;
+  available?: boolean;
+}): Promise<DishData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.category) searchParams.set("category", params.category);
+  if (params?.keyword) searchParams.set("keyword", params.keyword);
+  if (params?.available !== undefined)
+    searchParams.set("available", String(params.available));
+
+  const response = await authFetch(`${API_BASE}/api/menu/dishes?${searchParams}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "加载菜单库失败"));
+  }
+  return response.json();
+}
+
+export async function createDish(data: DishInput): Promise<DishData> {
+  const response = await authFetch(`${API_BASE}/api/menu/dishes`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "添加菜品失败"));
+  }
+  return response.json();
+}
+
+export async function updateDish(
+  id: number,
+  data: DishUpdateInput
+): Promise<DishData> {
+  const response = await authFetch(`${API_BASE}/api/menu/dishes/${id}`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "更新菜品失败"));
+  }
+  return response.json();
+}
+
+export async function deleteDish(id: number): Promise<void> {
+  const response = await authFetch(`${API_BASE}/api/menu/dishes/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "删除菜品失败"));
+  }
+}
+
+/** 上传菜品图片，返回相对地址（用 menuFileUrl 补全） */
+export async function uploadMenuImage(
+  file: File
+): Promise<{ url: string; filename: string }> {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const headers: Record<string, string> = {};
+  const token =
+    typeof window !== "undefined" ? localStorage.getItem("tulip_token") : null;
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await authFetch(`${API_BASE}/api/menu/upload`, {
+    method: "POST",
+    headers,
+    body: formData,
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "上传图片失败"));
+  }
+  return response.json();
+}
+
+export interface MenuOrderItemData {
+  id: number;
+  dish_id?: number | null;
+  dish_name: string;
+  image_url?: string | null;
+  category: string;
+  ingredients: DishIngredient[];
+  quantity: number;
+  notes?: string | null;
+  created_by: string;
+  created_at: string;
+}
+
+export interface MenuOrderData {
+  id: number;
+  title: string;
+  notes?: string | null;
+  items: MenuOrderItemData[];
+  dish_count: number;
+  item_count: number;
+  scope: string;
+  shared_with?: string[];
+  created_by: string;
+  group_id?: number | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface MenuOrderItemInput {
+  dish_id?: number;
+  dish_name?: string;
+  quantity?: number;
+  notes?: string | null;
+}
+
+export interface MenuOrderInput {
+  title?: string;
+  notes?: string | null;
+  items: MenuOrderItemInput[];
+  scope?: string;
+  shared_with?: string[];
+}
+
+export interface MenuOrderUpdateInput {
+  title?: string;
+  notes?: string | null;
+  scope?: string;
+  shared_with?: string[] | null;
+}
+
+export interface MenuShoppingResult {
+  created: number;
+  skipped_existing: number;
+  items_without_ingredients: number;
+  items: ShoppingItemData[];
+}
+
+export async function getMenuOrders(params?: {
+  limit?: number;
+}): Promise<MenuOrderData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.limit) searchParams.set("limit", String(params.limit));
+
+  const response = await authFetch(`${API_BASE}/api/menu/orders?${searchParams}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "加载菜单记录失败"));
+  }
+  return response.json();
+}
+
+export async function createMenuOrder(
+  data: MenuOrderInput
+): Promise<MenuOrderData> {
+  const response = await authFetch(`${API_BASE}/api/menu/orders`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "生成菜单失败"));
+  }
+  return response.json();
+}
+
+export async function getMenuOrder(id: number): Promise<MenuOrderData> {
+  const response = await authFetch(`${API_BASE}/api/menu/orders/${id}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "加载菜单失败"));
+  }
+  return response.json();
+}
+
+export async function updateMenuOrder(
+  id: number,
+  data: MenuOrderUpdateInput
+): Promise<MenuOrderData> {
+  const response = await authFetch(`${API_BASE}/api/menu/orders/${id}`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "更新菜单失败"));
+  }
+  return response.json();
+}
+
+export async function deleteMenuOrder(id: number): Promise<void> {
+  const response = await authFetch(`${API_BASE}/api/menu/orders/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "删除菜单失败"));
+  }
+}
+
+export async function addMenuOrderItems(
+  orderId: number,
+  items: MenuOrderItemInput[]
+): Promise<MenuOrderData> {
+  const response = await authFetch(
+    `${API_BASE}/api/menu/orders/${orderId}/items`,
+    {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ items }),
+    }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "加菜失败"));
+  }
+  return response.json();
+}
+
+export async function updateMenuOrderItem(
+  orderId: number,
+  itemId: number,
+  data: { quantity?: number; notes?: string | null }
+): Promise<MenuOrderData> {
+  const response = await authFetch(
+    `${API_BASE}/api/menu/orders/${orderId}/items/${itemId}`,
+    {
+      method: "PUT",
+      headers: authHeaders(),
+      body: JSON.stringify(data),
+    }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "修改菜品失败"));
+  }
+  return response.json();
+}
+
+export async function deleteMenuOrderItem(
+  orderId: number,
+  itemId: number
+): Promise<MenuOrderData> {
+  const response = await authFetch(
+    `${API_BASE}/api/menu/orders/${orderId}/items/${itemId}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(),
+    }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "删除菜品失败"));
+  }
+  return response.json();
+}
+
+export async function generateMenuShoppingList(
+  orderId: number
+): Promise<MenuShoppingResult> {
+  const response = await authFetch(
+    `${API_BASE}/api/menu/orders/${orderId}/shopping-list`,
+    {
+      method: "POST",
+      headers: authHeaders(),
+    }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "生成购物清单失败"));
+  }
+  return response.json();
 }

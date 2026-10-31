@@ -13,18 +13,35 @@ from typing import Literal, Optional
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
-from sqlalchemy import select, or_, case
+from sqlalchemy import select, or_, case, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import async_session_factory
-from ..models import Event, Todo, Package, Anniversary, WorkLog, Memory
+from ..models import Event, Todo, Package, Anniversary, WorkLog, Memory, Dish, DishOrder, DishOrderItem
 from ..models.rental import MeterReading
 from ..models.task import Task
 from ..models.shopping import ShoppingItem
 from ..models.account import Account
 from ..services.package_service import detect_carrier, refresh_package_status
 from ..services.rental_service import compute_monthly_breakdown
-from ..sharing_utils import build_access_filter, can_access_item, can_modify_item, shared_with_to_json
+from ..services import menu_service
+from ..services.menu_service import (
+    CATEGORY_LABELS,
+    creator_group_id,
+    ingredients_to_json,
+    parse_ingredients_input,
+    parse_tags_input,
+    tags_to_json,
+    validate_category,
+    validate_image_url,
+)
+from ..sharing_utils import (
+    build_access_filter,
+    can_access_item,
+    can_modify_item,
+    shared_with_from_json,
+    shared_with_to_json,
+)
 from .context import current_account_id, current_group_id, current_is_admin
 from .memory_utils import score_memory_relevance
 
@@ -1482,6 +1499,599 @@ async def shopping_tool(
     return f"❌ 未知操作: {action}，可选: add/list/update/toggle/delete"
 
 
+# ==================== 家庭小馆 ====================
+
+class OrderItemArg(BaseModel):
+    """点单中的一道菜"""
+    dish_id: Optional[int] = Field(None, description="菜单库里的菜品ID（推荐，来自 list_dishes）")
+    dish_name: Optional[str] = Field(None, description="菜名；菜单库里没有的菜也可以直接写，会作为自定义菜加入菜单")
+    quantity: int = Field(1, description="数量，1-99")
+    notes: Optional[str] = Field(None, description="口味备注，如少辣、不要香菜")
+
+
+class MenuToolInput(BaseModel):
+    """家庭小馆（点菜）参数。action: add_dish 添加菜品 / list_dishes 菜单库 / update_dish 修改菜品 / delete_dish 删除菜品 / create_order 点菜生成菜单 / list_orders 菜单记录 / get_order 菜单详情 / add_order_items 加菜 / update_order_item 改菜 / remove_order_item 去菜 / update_order 改菜单 / generate_shopping_list 生成购物清单"""
+    action: Literal[
+        "add_dish",
+        "list_dishes",
+        "update_dish",
+        "delete_dish",
+        "create_order",
+        "list_orders",
+        "get_order",
+        "add_order_items",
+        "update_order_item",
+        "remove_order_item",
+        "update_order",
+        "generate_shopping_list",
+    ] = Field(description="操作类型")
+    dish_id: Optional[int] = Field(None, description="菜品ID（update_dish/delete_dish 时必填）")
+    order_id: Optional[int] = Field(None, description="菜单ID（get_order/add_order_items/update_order_item/remove_order_item/update_order/generate_shopping_list 时必填）")
+    item_id: Optional[int] = Field(None, description="菜单中某道菜的ID（update_order_item/remove_order_item 时必填，可从 get_order 获取）")
+    quantity: Optional[int] = Field(None, description="数量（update_order_item 用，1-99）")
+    name: Optional[str] = Field(None, description="菜名（add_dish 时必填；update_dish 时可选）")
+    category: Optional[str] = Field(None, description="分类（meat 荤菜 / veg 素菜 / soup 汤羹 / cold 凉菜 / staple 主食 / dessert 甜点 / drink 饮品 / other 其他）")
+    description: Optional[str] = Field(None, description="菜品介绍（可选）")
+    image_url: Optional[str] = Field(None, description="菜品图片地址（可选，通常由前端上传）")
+    ingredients: Optional[str] = Field(None, description="食材/材料，格式：名称:数量，多项用逗号分隔，如：番茄:3个,鸡蛋:4个（可选）")
+    tags: Optional[str] = Field(None, description="标签，逗号分隔，如：下饭,微辣（可选）")
+    available: Optional[bool] = Field(None, description="是否可点（true 上架 / false 下架）")
+    title: Optional[str] = Field(None, description="菜单标题（create_order/update_order 用，默认“M月D日 点菜”）")
+    notes: Optional[str] = Field(None, description="菜单整体备注、口味要求（可选）")
+    items: Optional[list[OrderItemArg]] = Field(None, description="要点的菜列表（create_order/add_order_items 时必填）。每项可用 dish_id 或 dish_name，quantity 默认1，notes 可选")
+    scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
+    shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
+
+
+def _to_shanghai(value: Optional[datetime]) -> Optional[datetime]:
+    """把数据库里的 UTC 时间转成上海时间"""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(SHANGHAI_TZ)
+
+
+async def _nickname_map(session: AsyncSession, ids: set[str]) -> dict[str, str]:
+    """批量查询账号昵称"""
+    int_ids = sorted({int(value) for value in ids if str(value).isdigit()})
+    if not int_ids:
+        return {}
+    result = await session.execute(select(Account).where(Account.id.in_(int_ids)))
+    return {str(account.id): account.nickname for account in result.scalars().all()}
+
+
+def _format_order_lines(
+    items: list[DishOrderItem], names: Optional[dict[str, str]] = None
+) -> list[str]:
+    """把菜单项格式化为多行文本"""
+    lines: list[str] = []
+    for item in items:
+        line = f"  • {item.dish_name} ×{item.quantity}"
+        if item.notes:
+            line += f"（{item.notes}）"
+        if names and item.created_by in names:
+            line += f" — {names[item.created_by]}"
+        lines.append(line)
+    return lines
+
+
+def _ingredients_brief(raw: Optional[str], limit: int = 4) -> str:
+    """菜单库列表里的食材简述"""
+    ingredients = menu_service.ingredients_from_json(raw)
+    if not ingredients:
+        return ""
+    parts = []
+    for ingredient in ingredients[:limit]:
+        amount = f" {ingredient['amount']}" if ingredient.get("amount") else ""
+        parts.append(f"{ingredient['name']}{amount}")
+    if len(ingredients) > limit:
+        parts.append("等")
+    return "、".join(parts)
+
+
+@tool("menu_tool", args_schema=MenuToolInput)
+async def menu_tool(
+    action: str,
+    dish_id: Optional[int] = None,
+    order_id: Optional[int] = None,
+    item_id: Optional[int] = None,
+    quantity: Optional[int] = None,
+    name: Optional[str] = None,
+    category: Optional[str] = None,
+    description: Optional[str] = None,
+    image_url: Optional[str] = None,
+    ingredients: Optional[str] = None,
+    tags: Optional[str] = None,
+    available: Optional[bool] = None,
+    title: Optional[str] = None,
+    notes: Optional[str] = None,
+    items: Optional[list] = None,
+    scope: Optional[str] = None,
+    shared_with: Optional[str] = None,
+) -> str:
+    """家庭小馆：管理菜单库和点单生成菜单。action 可选值：
+    add_dish（上传菜品到菜单库，需 name，可带 category/description/ingredients/tags）
+    list_dishes（查看菜单库里有什么菜）
+    update_dish / delete_dish（修改/删除菜单库里的菜，需 dish_id）
+    create_order（点菜并生成菜单，需 items；如用户说“点个番茄炒蛋和米饭”）
+    list_orders（查看最近生成的菜单）
+    get_order（查看某个菜单的详情，需 order_id）
+    add_order_items（往菜单里继续加菜，需 order_id + items）
+    update_order_item（改某道菜的数量/口味备注，需 order_id + item_id）
+    remove_order_item（从菜单里去掉某道菜，需 order_id + item_id）
+    update_order（改菜单标题/备注/共享范围）
+    generate_shopping_list（把菜单里的食材加入购物清单，需 order_id）
+    """
+    account_id = _account_id()
+    group_id = _group_id()
+
+    if action == "add_dish":
+        if not name or not name.strip():
+            return "❌ add_dish 操作需要 name 参数"
+        dish_name = name.strip()
+        if len(dish_name) > 100:
+            return "❌ 菜名不能超过 100 个字符"
+        try:
+            dish_category = category or "other"
+            validate_category(dish_category)
+            dish_description = description.strip() or None if description else None
+            if dish_description and len(dish_description) > 1000:
+                raise ValueError("菜品介绍不能超过 1000 个字符")
+            dish_image = validate_image_url(image_url)
+            parsed_ingredients = parse_ingredients_input(ingredients)
+            parsed_tags = parse_tags_input(tags)
+            if scope is not None and scope not in ("personal", "shared"):
+                raise ValueError("可见范围必须为 personal 或 shared")
+            effective_scope = scope or "shared"
+        except ValueError as exc:
+            return f"❌ {exc}"
+
+        async with async_session_factory() as session:
+            shared_with_json = await _resolve_shared_with(session, shared_with, effective_scope, group_id)
+            dish = Dish(
+                name=dish_name,
+                category=dish_category,
+                description=dish_description,
+                image_url=dish_image,
+                ingredients=ingredients_to_json(parsed_ingredients),
+                tags=tags_to_json(parsed_tags),
+                available=available if available is not None else True,
+                scope=effective_scope,
+                shared_with=shared_with_json,
+                created_by=account_id,
+                group_id=group_id if (effective_scope == "shared" and not shared_with_json) else None,
+            )
+            session.add(dish)
+            await session.commit()
+            await session.refresh(dish)
+            return f"🍳 已把「{dish.name}」加入菜单库 [{dish.id}]"
+
+    if action == "list_dishes":
+        if category is not None:
+            try:
+                validate_category(category)
+            except ValueError as exc:
+                return f"❌ {exc}"
+        if scope is not None and scope not in ("personal", "shared"):
+            return "❌ 可见范围必须为 personal 或 shared"
+
+        async with async_session_factory() as session:
+            query = select(Dish).where(
+                build_access_filter(Dish, account_id, group_id)
+            )
+            if category:
+                query = query.where(Dish.category == category)
+            if available is not None:
+                query = query.where(Dish.available == available)
+            result = await session.execute(query.order_by(Dish.created_at.desc()).limit(200))
+            dishes = menu_service.sort_dishes(list(result.scalars().all()))
+
+            if not dishes:
+                return "📖 菜单库还是空的，先上传几道菜吧（add_dish）"
+
+            lines = [f"📖 菜单库（共 {len(dishes)} 道）："]
+            current_category: Optional[str] = None
+            for dish in dishes:
+                if dish.category != current_category:
+                    current_category = dish.category
+                    lines.append(f"【{CATEGORY_LABELS.get(dish.category, dish.category)}】")
+                line = f"  [{dish.id}] {dish.name}"
+                if not dish.available:
+                    line += "（已下架）"
+                brief = _ingredients_brief(dish.ingredients)
+                if brief:
+                    line += f" · 材料：{brief}"
+                dish_tags = menu_service.tags_from_json(dish.tags)
+                if dish_tags:
+                    line += f" · {'/'.join(dish_tags)}"
+                lines.append(line)
+            return "\n".join(lines)
+
+    if action == "update_dish":
+        if dish_id is None:
+            return "❌ update_dish 操作需要 dish_id 参数"
+        try:
+            new_name = name.strip() if name is not None else None
+            if name is not None and not new_name:
+                raise ValueError("菜名不能为空")
+            if new_name and len(new_name) > 100:
+                raise ValueError("菜名不能超过 100 个字符")
+            if category is not None:
+                validate_category(category)
+            new_description = description.strip() or None if description is not None else None
+            if new_description and len(new_description) > 1000:
+                raise ValueError("菜品介绍不能超过 1000 个字符")
+            new_image = validate_image_url(image_url) if image_url is not None else None
+            new_ingredients = parse_ingredients_input(ingredients) if ingredients is not None else None
+            new_tags = parse_tags_input(tags) if tags is not None else None
+            if scope is not None and scope not in ("personal", "shared"):
+                raise ValueError("可见范围必须为 personal 或 shared")
+        except ValueError as exc:
+            return f"❌ {exc}"
+
+        async with async_session_factory() as session:
+            dish = await session.get(Dish, dish_id)
+            if not dish:
+                return f"❌ 未找到菜品 ID: {dish_id}"
+            if not _can_modify(dish, account_id):
+                return "❌ 无权修改此菜品"
+
+            if name is not None:
+                dish.name = new_name
+            if category is not None:
+                dish.category = category
+            if description is not None:
+                dish.description = new_description
+            if image_url is not None:
+                dish.image_url = new_image
+            if ingredients is not None:
+                dish.ingredients = ingredients_to_json(new_ingredients)
+            if tags is not None:
+                dish.tags = tags_to_json(new_tags)
+            if available is not None:
+                dish.available = available
+
+            if scope is not None or shared_with is not None:
+                if scope is not None:
+                    effective_scope = scope
+                elif shared_with:
+                    effective_scope = "shared"
+                else:
+                    effective_scope = dish.scope
+
+                if shared_with is None:
+                    effective_shared = shared_with_from_json(dish.shared_with)
+                else:
+                    resolved = await _resolve_shared_with(
+                        session, shared_with, effective_scope, group_id
+                    )
+                    effective_shared = shared_with_from_json(resolved)
+
+                if effective_scope == "personal":
+                    dish.scope = "personal"
+                    dish.shared_with = None
+                    dish.group_id = None
+                elif effective_shared:
+                    dish.scope = "shared"
+                    dish.shared_with = shared_with_to_json(effective_shared)
+                    dish.group_id = None
+                else:
+                    dish.scope = "shared"
+                    dish.shared_with = None
+                    dish.group_id = await creator_group_id(
+                        session, dish.created_by, account_id, group_id
+                    )
+
+            dish.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            return f"✅ 已更新菜品「{dish.name}」"
+
+    if action == "delete_dish":
+        if dish_id is None:
+            return "❌ delete_dish 操作需要 dish_id 参数"
+        async with async_session_factory() as session:
+            dish = await session.get(Dish, dish_id)
+            if not dish:
+                return f"❌ 未找到菜品 ID: {dish_id}"
+            if not _can_modify(dish, account_id):
+                return "❌ 无权删除此菜品"
+
+            dish_name = dish.name
+            # 历史菜单保留快照，仅解除对已删除菜品的引用
+            await session.execute(
+                update(DishOrderItem)
+                .where(DishOrderItem.dish_id == dish_id)
+                .values(dish_id=None)
+            )
+            await session.delete(dish)
+            await session.commit()
+            return f"🗑️ 已从菜单库删除「{dish_name}」（已生成的菜单不受影响）"
+
+    if action == "create_order":
+        if not items:
+            return "❌ create_order 操作需要 items 参数（要点的菜）"
+        if scope is not None and scope not in ("personal", "shared"):
+            return "❌ 可见范围必须为 personal 或 shared"
+
+        async with async_session_factory() as session:
+            shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
+            try:
+                order, order_items = await menu_service.create_order(
+                    session,
+                    account_id,
+                    group_id,
+                    title,
+                    notes,
+                    items,
+                    scope=scope or "shared",
+                    shared_with_json=shared_with_json,
+                )
+            except menu_service.MenuServiceError as exc:
+                return f"❌ {exc.message}"
+
+            lines = [f"🍽️ 已生成菜单「{order.title}」[{order.id}]"]
+            lines.extend(_format_order_lines(order_items))
+            lines.append(f"共 {len(order_items)} 道菜。想继续加菜可以说“再加个XX”。")
+            return "\n".join(lines)
+
+    if action == "list_orders":
+        async with async_session_factory() as session:
+            query = (
+                select(DishOrder)
+                .where(build_access_filter(DishOrder, account_id, group_id))
+                .order_by(DishOrder.created_at.desc(), DishOrder.id.desc())
+                .limit(10)
+            )
+            result = await session.execute(query)
+            orders = list(result.scalars().all())
+            if not orders:
+                return "📋 还没有生成过菜单，点几道菜试试吧"
+
+            items_by_order = await menu_service.fetch_items_by_order_ids(
+                session, [order.id for order in orders]
+            )
+            lines = ["📋 最近的菜单："]
+            for order in orders:
+                order_items = items_by_order.get(order.id, [])
+                created = _to_shanghai(order.created_at)
+                created_label = created.strftime("%m-%d %H:%M") if created else ""
+                lines.append(
+                    f"  [{order.id}] {order.title} · "
+                    f"{len(order_items)} 道菜 · {created_label}"
+                )
+                if order_items:
+                    preview = "、".join(
+                        f"{item.dish_name}×{item.quantity}" for item in order_items[:5]
+                    )
+                    if len(order_items) > 5:
+                        preview += " 等"
+                    lines.append(f"      {preview}")
+            return "\n".join(lines)
+
+    if action == "get_order":
+        if order_id is None:
+            return "❌ get_order 操作需要 order_id 参数"
+        async with async_session_factory() as session:
+            order = await session.get(DishOrder, order_id)
+            if not order:
+                return f"❌ 未找到菜单 ID: {order_id}"
+            if not can_access_item(order, account_id, group_id):
+                return "❌ 无权查看此菜单"
+
+            order_items = await menu_service.fetch_order_items(session, order_id)
+            names = await _nickname_map(
+                session,
+                {order.created_by} | {item.created_by for item in order_items},
+            )
+            created = _to_shanghai(order.created_at)
+            created_label = created.strftime("%m-%d %H:%M") if created else ""
+            lines = [
+                f"🍽️ 菜单「{order.title}」[{order.id}]",
+                f"点单人：{names.get(order.created_by, '未知')} · 生成时间：{created_label}",
+            ]
+            if order.notes:
+                lines.append(f"备注：{order.notes}")
+            if not order_items:
+                lines.append("（菜单里还没有菜）")
+            else:
+                lines.extend(_format_order_lines(order_items, names))
+            return "\n".join(lines)
+
+    if action == "add_order_items":
+        if order_id is None:
+            return "❌ add_order_items 操作需要 order_id 参数"
+        if not items:
+            return "❌ add_order_items 操作需要 items 参数"
+
+        async with async_session_factory() as session:
+            order = await session.get(DishOrder, order_id)
+            if not order:
+                return f"❌ 未找到菜单 ID: {order_id}"
+            if not _can_act(order, account_id, group_id):
+                return "❌ 无权操作此菜单"
+
+            existing_items = await menu_service.fetch_order_items(session, order_id)
+            try:
+                await menu_service.append_order_items(
+                    session,
+                    order,
+                    existing_items,
+                    items,
+                    account_id,
+                    group_id,
+                )
+            except menu_service.MenuServiceError as exc:
+                return f"❌ {exc.message}"
+
+            order_items = await menu_service.fetch_order_items(session, order_id)
+            lines = [f"✅ 已加到菜单「{order.title}」："]
+            lines.extend(_format_order_lines(order_items))
+            return "\n".join(lines)
+
+    if action == "update_order_item":
+        if order_id is None or item_id is None:
+            return "❌ update_order_item 操作需要 order_id 和 item_id 参数"
+        if quantity is None and notes is None:
+            return "❌ 请提供要修改的 quantity 或 notes"
+
+        async with async_session_factory() as session:
+            order = await session.get(DishOrder, order_id)
+            if not order:
+                return f"❌ 未找到菜单 ID: {order_id}"
+            if not _can_act(order, account_id, group_id):
+                return "❌ 无权操作此菜单"
+
+            order_item = await session.get(DishOrderItem, item_id)
+            if not order_item or order_item.order_id != order_id:
+                return "❌ 这道菜不在该菜单中"
+            if not (_can_modify(order, account_id) or order_item.created_by == account_id):
+                return "❌ 无权修改这道菜"
+
+            if quantity is not None:
+                if quantity < 1 or quantity > menu_service.MAX_ITEM_QUANTITY:
+                    return f"❌ 数量必须在 1 ~ {menu_service.MAX_ITEM_QUANTITY} 之间"
+                order_item.quantity = quantity
+            if notes is not None:
+                cleaned_notes = notes.strip()
+                if len(cleaned_notes) > 500:
+                    return "❌ 备注不能超过 500 个字符"
+                order_item.notes = cleaned_notes or None
+
+            order.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            return (
+                f"✅ 已更新「{order_item.dish_name}」：×{order_item.quantity}"
+                + (f"（{order_item.notes}）" if order_item.notes else "")
+            )
+
+    if action == "remove_order_item":
+        if order_id is None or item_id is None:
+            return "❌ remove_order_item 操作需要 order_id 和 item_id 参数"
+        async with async_session_factory() as session:
+            order = await session.get(DishOrder, order_id)
+            if not order:
+                return f"❌ 未找到菜单 ID: {order_id}"
+            if not _can_act(order, account_id, group_id):
+                return "❌ 无权操作此菜单"
+
+            order_item = await session.get(DishOrderItem, item_id)
+            if not order_item or order_item.order_id != order_id:
+                return "❌ 这道菜不在该菜单中"
+            if not (_can_modify(order, account_id) or order_item.created_by == account_id):
+                return "❌ 无权删除这道菜"
+
+            dish_name = order_item.dish_name
+            await session.delete(order_item)
+            order.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            return f"🗑️ 已从菜单「{order.title}」去掉「{dish_name}」"
+
+    if action == "update_order":
+        if order_id is None:
+            return "❌ update_order 操作需要 order_id 参数"
+        if title is None and notes is None and scope is None and shared_with is None:
+            return "❌ 请提供要修改的字段（title/notes/scope/shared_with）"
+        try:
+            if title is not None:
+                if not title.strip():
+                    raise ValueError("菜单标题不能为空")
+                if len(title.strip()) > 100:
+                    raise ValueError("菜单标题不能超过 100 个字符")
+            if notes is not None and len(notes) > 500:
+                raise ValueError("备注不能超过 500 个字符")
+            if scope is not None and scope not in ("personal", "shared"):
+                raise ValueError("可见范围必须为 personal 或 shared")
+        except ValueError as exc:
+            return f"❌ {exc}"
+
+        async with async_session_factory() as session:
+            order = await session.get(DishOrder, order_id)
+            if not order:
+                return f"❌ 未找到菜单 ID: {order_id}"
+            if not _can_modify(order, account_id):
+                return "❌ 无权修改此菜单"
+
+            if title is not None:
+                order.title = title.strip()
+            if notes is not None:
+                order.notes = notes.strip() or None
+
+            if scope is not None or shared_with is not None:
+                if scope is not None:
+                    effective_scope = scope
+                elif shared_with:
+                    effective_scope = "shared"
+                else:
+                    effective_scope = order.scope
+
+                if shared_with is None:
+                    effective_shared = shared_with_from_json(order.shared_with)
+                else:
+                    resolved = await _resolve_shared_with(
+                        session, shared_with, effective_scope, group_id
+                    )
+                    effective_shared = shared_with_from_json(resolved)
+
+                if effective_scope == "personal":
+                    order.scope = "personal"
+                    order.shared_with = None
+                    order.group_id = None
+                elif effective_shared:
+                    order.scope = "shared"
+                    order.shared_with = shared_with_to_json(effective_shared)
+                    order.group_id = None
+                else:
+                    order.scope = "shared"
+                    order.shared_with = None
+                    order.group_id = await creator_group_id(
+                        session, order.created_by, account_id, group_id
+                    )
+
+            order.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            return f"✅ 已更新菜单「{order.title}」"
+
+    if action == "generate_shopping_list":
+        if order_id is None:
+            return "❌ generate_shopping_list 操作需要 order_id 参数"
+        async with async_session_factory() as session:
+            order = await session.get(DishOrder, order_id)
+            if not order:
+                return f"❌ 未找到菜单 ID: {order_id}"
+            if not _can_act(order, account_id, group_id):
+                return "❌ 无权操作此菜单"
+
+            order_items = await menu_service.fetch_order_items(session, order_id)
+            result = await menu_service.generate_order_shopping_list(
+                session, order, order_items, account_id, group_id
+            )
+
+            if result["created"] == 0 and result["skipped_existing"] == 0:
+                if result["items_without_ingredients"] > 0:
+                    return "🛒 菜单里的菜还没有填写食材，无法生成购物清单"
+                return "🛒 菜单里还没有可生成的食材"
+
+            if result["created"] == 0:
+                return (
+                    "✅ 菜单食材都已在购物清单中"
+                    f"（{result['skipped_existing']} 项已存在）"
+                )
+
+            parts = [f"🛒 已生成购物清单：新增 {result['created']} 项"]
+            if result["skipped_existing"]:
+                parts.append(f"跳过 {result['skipped_existing']} 项已存在")
+            if result["items_without_ingredients"]:
+                parts.append(f"{result['items_without_ingredients']} 道菜未填写食材")
+            return "，".join(parts)
+
+    return (
+        "❌ 未知操作: "
+        f"{action}，可选: add_dish/list_dishes/update_dish/delete_dish/"
+        "create_order/list_orders/get_order/add_order_items/update_order_item/"
+        "remove_order_item/update_order/generate_shopping_list"
+    )
+
 # ==================== 长期记忆 ====================
 
 class MemoryToolInput(BaseModel):
@@ -1635,6 +2245,7 @@ def get_all_tools():
         task_tool,
         rental_tool,
         shopping_tool,
+        menu_tool,
         memory_tool,
         get_current_time,
         calculate,

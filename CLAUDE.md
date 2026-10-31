@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-TulipAgent (🌷) is a personal AI assistant designed for couples. It combines an LLM chat agent with structured data domains: schedule events, todos, express packages, anniversaries, work logs, work tasks, rental utilities (meter readings), shopping lists, and long-term memory. All UI text and agent prompts are in **Chinese** — keep new user-facing strings in Chinese.
+TulipAgent (🌷) is a personal AI assistant designed for couples. It combines an LLM chat agent with structured data domains: schedule events, todos, express packages, anniversaries, work logs, work tasks, rental utilities (meter readings), shopping lists, group dish ordering「家庭小馆」(menu library + generated menus), and long-term memory. All UI text and agent prompts are in **Chinese** — keep new user-facing strings in Chinese.
 
 ## Tech Stack
 
@@ -36,7 +36,15 @@ npm run dev       # http://localhost:3000
 npm run build
 npm run lint
 npx tsc           # type check (no build required)
+
+# Android (Capacitor, remote-load mode — see docs/android-app.md)
+npm run android:assets   # regenerate icons/splash (sharp + SVG)
+npm run android:sync     # cap sync android
+npm run android:build    # debug APK via Gradle (needs JDK 21 + Android SDK)
+npm run android:open     # open frontend/android in Android Studio
 ```
+
+`.github/workflows/android-build.yml` builds the debug APK on GitHub Actions (`workflow_dispatch`).
 
 The frontend calls the backend at `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`, `src/lib/api.ts`).
 
@@ -44,6 +52,7 @@ The frontend calls the backend at `NEXT_PUBLIC_API_URL` (default `http://localho
 
 - `start.bat` / `stop.bat` — launch/kill backend (`uv run main.py`) + frontend (`npm run dev`) in separate windows.
 - `docker compose up -d` — production deployment; see `docs/docker-deployment.md` for the full guide (env from `.env.production.example`).
+- 内网访问：后端监听 `0.0.0.0:8000`，`next dev` 默认监听 `0.0.0.0:3000`。未设置 `NEXT_PUBLIC_API_URL` 时，`lib/api-base.ts`（`api.ts` 与 `auth-context.tsx` 共用）按当前页面主机名推导后端地址（`<当前主机>:8000`），手机/平板打开 `http://<电脑IP>:3000` 即可使用；后端 CORS 正则放行私有网段（192.168 / 10 / 172.16-31），`frontend/next.config.ts` 的 `allowedDevOrigins` 同样放行这些网段。若外部设备连不上，检查 Windows 防火墙是否允许 Node.js/Python 的 3000、8000 入站。
 
 ## Architecture
 
@@ -59,7 +68,7 @@ LangGraph two-node loop, compiled graph is a module-level singleton:
 
 `context.py` passes caller identity to tools via `contextvars` (`current_account_id`, `current_group_id`, `current_is_admin`) — set by the chat router before invoking the graph. Every tool reads these and opens its **own** DB session via `async_session_factory` (no session injection into tools).
 
-Tools in `tools.py` are **domain dispatchers** — one tool per domain with an `action` parameter (e.g. `schedule_tool(action="create")`), keeping the LLM tool schema small (11 tools instead of 40+). Register new dispatchers in `get_all_tools()`. Domains: schedule, todos, packages, anniversaries, work logs (same-day entries merge into a JSON array), work tasks (progress/archive), meter readings + rental summary (delegates to `services/rental_service.py`), shopping items (purchased toggle), memories (save/recall/delete — recall ranked by `memory_utils.score_memory_relevance`), plus `get_current_time` and `calculate` (uses `eval` with a character allowlist).
+Tools in `tools.py` are **domain dispatchers** — one tool per domain with an `action` parameter (e.g. `schedule_tool(action="create")`), keeping the LLM tool schema small (12 tools instead of 40+). Register new dispatchers in `get_all_tools()`. Domains: schedule, todos, packages, anniversaries, work logs (same-day entries merge into a JSON array), work tasks (progress/archive), meter readings + rental summary (delegates to `services/rental_service.py`), shopping items (purchased toggle), group dish ordering「家庭小馆」(`menu_tool`: menu-library dishes with image/ingredients/tags and orders that snapshot dishes into a generated menu; shares `services/menu_service.py` with the router), memories (save/recall/delete — recall ranked by `memory_utils.score_memory_relevance`), plus `get_current_time` and `calculate` (uses `eval` with a character allowlist).
 
 ### Sharing & data isolation (the core pattern)
 
@@ -91,15 +100,17 @@ Token-based auth, **no passwords**. Accounts are created by an admin.
 
 - Models in `backend/app/models/` (one file per model, all inherit `database.Base`). `database.py` provides the async engine, `async_session_factory`, `init_db()` (auto-creates tables on startup), and the `get_db()` FastAPI dependency.
 - SQLite at `./data/sqlite/tulipagent.db`; other data dirs: `./data/chroma/`, `./data/files/` (created by `ensure_data_dirs()`).
+- Menu dish images are uploaded via `POST /api/menu/upload` (multipart, JPG/PNG/WebP/GIF ≤5MB) into `FILES_DIR/menu/` and served publicly at `/files` (StaticFiles mount in `main.py`). The DB stores relative URLs such as `/files/menu/<uuid>.jpg`; the frontend resolves them with `menuFileUrl()`.
 - Time conventions: "today"/business-date logic uses the Shanghai timezone (`SHANGHAI_TZ` in `tools.py`); `created_at`/`updated_at` columns use UTC.
 
 ### Routers (backend/app/routers/)
 
-Registered in `backend/app/main.py`: `auth`, `admin`, `chat`, `events`, `todos`, `packages`, `anniversaries`, `work_logs`, `rentals`, `tasks`, `llm`, `memory`, `shopping`.
+Registered in `backend/app/main.py`: `auth`, `admin`, `chat`, `events`, `todos`, `packages`, `anniversaries`, `work_logs`, `rentals`, `tasks`, `llm`, `memory`, `shopping`, `menu`.
 
 - `chat.py`: `POST /api/chat/send` (REST), `GET /api/chat/welcome`, `GET /api/chat/conversations[/{id}]` (persisted via `Conversation` model). Live chat sessions are an in-memory `SessionStore` with TTL/capacity eviction — **lost on restart**. Agent failures are caught and returned as a friendly Chinese fallback reply.
 - `packages.py`: Kuaidi100 tracking integration (`services/package_service.py` — carrier auto-detect via API with local regex fallback; multi-endpoint status query). `scheduler.py` runs an APScheduler `AsyncIOScheduler` (started/stopped in FastAPI lifespan) that refreshes non-delivered packages every 60 minutes.
 - `rentals.py`: meter readings + monthly cost breakdown using per-unit prices from settings (`ELECTRICITY_PRICE`, `COLD_WATER_PRICE`, `HOT_WATER_PRICE`).
+- `menu.py`: group dish ordering「家庭小馆」 — dish catalog (`/api/menu/dishes`, with image upload), orders (`/api/menu/orders`) whose items are **snapshots** of dishes (name/image/category/ingredients survive dish edits/deletes), and `POST /api/menu/orders/{id}/shopping-list` (aggregates snapshot ingredients, dedupes against visible unpurchased shopping items, mirrors the order's sharing scope). Orders have **no status/workflow** — anyone with access can keep adding, adjusting or removing dishes. Business rules live in `services/menu_service.py`.
 - `llm.py`: LLM config introspection/test/reset.
 
 ### Frontend (frontend/src/)
@@ -107,15 +118,18 @@ Registered in `backend/app/main.py`: `auth`, `admin`, `chat`, `events`, `todos`,
 - `contexts/auth-context.tsx`: `AuthProvider`; token in `localStorage` (`tulip_token`); `useAuth()` exposes `isAuthenticated`, `isAdmin`, `login`, `logout`.
 - `lib/api.ts`: **all** backend API calls live here as typed functions over `authFetch()`, which attaches the Bearer token and redirects to `/login` on 401. Add new API functions here.
 - `lib/data-events.ts`: in-process event bus (`emitDataChange(domain)` / `useDataChangeListener(domain, cb)`) for cross-component refresh — call `emitDataChange` after any mutation so all lists of that domain refresh.
-- Pages: `/` (chat + work hub with tabs for events/todos/packages/anniversaries/work-logs/tasks/rentals/shopping), `/login`, `/admin`.
+- `lib/toast.ts` + `components/ui/toaster.tsx`: global top toast (`showToast(message, tone?, duration?)`), auto-dismisses after ~2.8s. Use it for success/action feedback instead of persistent inline notice banners; load-failure banners can stay inline.
+- Pages: `/` (chat + work hub with tabs for events/todos/packages/anniversaries/work-logs/tasks/rentals/shopping/menu), `/login`, `/admin`.
 - `proxy.ts`: route guard (basic; real auth enforcement is client-side via AuthContext).
+- **Android app**: `capacitor.config.ts` + `android/` (generated) + `android-web/index.html` (offline error page). Remote-load mode: the WebView opens the public deployment (`server.url`), so web changes ship without rebuilding the APK; changing the URL or native config does require a rebuild. API calls stay same-origin (`/api/...`), so no CORS changes are needed. Cleartext HTTP is explicitly enabled (`cleartext`, `usesCleartextTraffic`). Icons/splash come from `scripts/generate-android-assets.mjs`. Full guide: `docs/android-app.md`.
 - Shared UI primitives in `components/ui/` (button, card, input, tabs, dialogs, date-time-picker, share-selector). `share-selector.tsx` + `share-info-section.tsx` render the scope/shared_with UI used across domains.
+- `components/menu/`:外卖式点菜交互。`menu-page.tsx` (数据加载 + 点菜/商家管理视图切换 + 弹窗编排), `ordering-view.tsx` (顾客端：左侧分类栏 + 菜品列表 + 可展开的已选菜品购物车 + 右上角菜单记录/商家管理入口), `order-records-dialog.tsx` (顾客端菜单记录列表), `merchant-panel.tsx` (商家端：菜品上传/编辑/删除/上下架 + 查看家人点的菜单，无确认/状态操作), `dish-dialog.tsx` (upload/edit dish + image), `order-create-dialog.tsx` (cart → 一键下单), `order-detail-dialog.tsx` (加菜/改数量/移除/买食材/编辑/删除；破坏性操作在 ⋯ 更多), `add-dishes-dialog.tsx`, `quantity-stepper.tsx`, `menu-constants.ts` (Chinese labels). All domain mutations emit `emitDataChange("menu")`; shopping-list generation emits `emitDataChange("shopping")`.
 
 ## Key Patterns & Gotchas
 
 - To add a new domain feature end-to-end, follow the existing template: model file → router (group-scoped CRUD using `sharing_utils`) → register in `main.py` → a dispatcher `@tool` with `action`-parameter actions in `tools.py` (register in `get_all_tools`) → `lib/api.ts` functions → components + work-hub tab → `emitDataChange` domain.
-- `AGENTS.md` at the repo root predates the shopping/rentals/tasks/work-logs/memory features — treat its architecture section as partially outdated (this file is the current reference).
+- `AGENTS.md` at the repo root predates the shopping/rentals/tasks/work-logs/memory/menu features — treat its architecture section as partially outdated (this file is the current reference).
 - Chat session history is in-memory; conversation persistence goes through the `Conversation` model.
 - The `calculate` tool's `eval` is intentionally allowlist-constrained — keep that guard if modifying it.
 - Anniversary dates are date-only with `repeat_rule` (`yearly`/`none`); frontend supports lunar dates via `lunar-javascript` (`lib/lunar-utils.ts`).
-- `README.md` API endpoint list is incomplete (missing work-logs, tasks, rentals, shopping, memory) — check the routers directly.
+- `README.md` API endpoint list is incomplete (missing work-logs, tasks, rentals, shopping, memory, menu) — check the routers directly.

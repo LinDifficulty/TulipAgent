@@ -158,6 +158,14 @@ async def init_db():
             )
         except Exception:
             logger.debug("Column calendar_type already exists on anniversaries, skipping")
+        # 自动迁移：删除 dish_orders 的遗留 status 列（家庭小馆已无状态流转）
+        try:
+            info_result = await conn.execute(text("PRAGMA table_info(dish_orders)"))
+            columns = {row[1] for row in info_result.fetchall()}
+            if "status" in columns:
+                await conn.execute(text("ALTER TABLE dish_orders DROP COLUMN status"))
+        except Exception:
+            logger.warning("Dish orders status column migration skipped (table may not exist yet)")
 
 
 async def close_db():

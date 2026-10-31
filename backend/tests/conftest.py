@@ -41,8 +41,8 @@ async def setup_database():
 
 @pytest.fixture
 async def db_session() -> AsyncGenerator[AsyncSession, None]:
-    """获取测试数据库会话"""
-    async with AsyncSession(test_engine) as session:
+    """获取测试数据库会话（与生产 async_session_factory 一致）"""
+    async with AsyncSession(test_engine, expire_on_commit=False) as session:
         yield session
 
 

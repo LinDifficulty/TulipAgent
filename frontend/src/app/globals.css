@@ -166,10 +166,15 @@ body {
   button,
   [role="button"],
   a {
-    min-height: 44px;
-    min-width: 44px;
     touch-action: manipulation;
     -webkit-touch-callout: none;
+  }
+  /* 开关类控件有固定的滑轨尺寸，不参与最小尺寸放大，否则会被撑成圆形 */
+  button:not([role="switch"]),
+  [role="button"]:not([role="switch"]),
+  a {
+    min-height: 44px;
+    min-width: 44px;
   }
   button + button,
   [role="button"] + [role="button"] {

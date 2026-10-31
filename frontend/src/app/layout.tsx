@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Noto_Sans_SC } from "next/font/google";
 import { AuthProvider } from "@/contexts/auth-context";
+import { Toaster } from "@/components/ui/toaster";
 import "highlight.js/styles/github.css";
 import "./globals.css";
 
@@ -30,11 +31,16 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN" className={`h-full antialiased ${notoSansSC.variable}`}>
+    <html
+      lang="zh-CN"
+      className={`h-full antialiased ${notoSansSC.variable}`}
+      suppressHydrationWarning
+    >
       <body
         className={`${notoSansSC.className}`}
       >
         <AuthProvider>{children}</AuthProvider>
+        <Toaster />
       </body>
     </html>
   );

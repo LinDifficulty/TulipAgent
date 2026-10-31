@@ -1,11 +1,14 @@
 """FastAPI 应用入口"""
 from contextlib import asynccontextmanager
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from .config import get_settings, ensure_data_dirs
 from .database import init_db, close_db, async_session_factory
-from .routers import chat_router, events_router, todos_router, packages_router, anniversaries_router, work_logs_router, rentals_router, tasks_router, llm_router, auth_router, admin_router, memory_router, shopping_router
+from .routers import chat_router, events_router, todos_router, packages_router, anniversaries_router, work_logs_router, rentals_router, tasks_router, llm_router, auth_router, admin_router, memory_router, shopping_router, menu_router
 from .services.scheduler import start_scheduler, stop_scheduler
 from .models.account import Account
 from .models.group import UserGroup
@@ -60,9 +63,17 @@ def create_app() -> FastAPI:
     # 注意: allow_credentials=True 时 allow_origins 不能为 ["*"]，
     # 必须指定明确的来源列表（浏览器 CORS 规范限制）
     cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",") if origin.strip()]
+    # 内网访问：手机/平板通过局域网 IP 打开前端时，来源是私有网段地址，
+    # 这里用正则放行，避免每换一次 IP 都要改配置
+    lan_origin_regex = (
+        r"^https?://(?:192\.168\.\d{1,3}\.\d{1,3}"
+        r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+        r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?$"
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
+        allow_origin_regex=lan_origin_regex,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -82,6 +93,11 @@ def create_app() -> FastAPI:
     app.include_router(llm_router)
     app.include_router(memory_router)
     app.include_router(shopping_router)
+    app.include_router(menu_router)
+
+    # 静态文件：菜品图片等上传内容
+    Path(settings.FILES_DIR).mkdir(parents=True, exist_ok=True)
+    app.mount("/files", StaticFiles(directory=settings.FILES_DIR), name="files")
 
     # 健康检查
     @app.get("/")

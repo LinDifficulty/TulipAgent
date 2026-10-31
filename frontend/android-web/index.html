@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <title>TulipAgent</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --background: #f8f6fb;
+        --foreground: #1c1525;
+        --muted: #6b5f7d;
+        --primary: #8b5cf6;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --background: #0d0a12;
+          --foreground: #ede8f5;
+          --muted: #9890a8;
+          --primary: #a78bfa;
+        }
+      }
+      * {
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+      }
+      html,
+      body {
+        height: 100%;
+      }
+      body {
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        padding: 32px calc(24px + env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom))
+          calc(24px + env(safe-area-inset-left));
+        background: var(--background);
+        color: var(--foreground);
+        font-family: "Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+        text-align: center;
+        line-height: 1.6;
+      }
+      .logo {
+        font-size: 56px;
+        line-height: 1;
+        margin-bottom: 8px;
+      }
+      h1 {
+        font-size: 20px;
+        font-weight: 600;
+        margin: 0;
+      }
+      p {
+        font-size: 14px;
+        color: var(--muted);
+        margin: 0;
+        max-width: 320px;
+      }
+      button {
+        margin-top: 16px;
+        min-width: 160px;
+        min-height: 44px;
+        padding: 0 24px;
+        border: none;
+        border-radius: 999px;
+        background: var(--primary);
+        color: #fff;
+        font-size: 15px;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+      }
+      button:active {
+        opacity: 0.8;
+      }
+      .hint {
+        font-size: 12px;
+        color: var(--muted);
+        margin-top: 20px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="logo">🌷</div>
+    <h1>暂时连不上服务器</h1>
+    <p>请检查手机网络后重试。如果一直无法连接，可能是服务器正在重启。</p>
+    <button type="button" id="retry">重新连接</button>
+    <p class="hint" id="hint"></p>
+    <script>
+      // 与 capacitor.config.ts 中的 server.url 保持一致
+      var SERVER_URL = "http://47.93.205.87/";
+      var retryButton = document.getElementById("retry");
+      var hint = document.getElementById("hint");
+
+      retryButton.addEventListener("click", function () {
+        hint.textContent = "正在连接…";
+        retryButton.disabled = true;
+        window.location.href = SERVER_URL;
+      });
+
+      // 页面从服务器加载失败时，WebView 会跳到本页；显示当前时间方便判断
+      hint.textContent = "上次尝试时间：" + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    </script>
+  </body>
+</html>

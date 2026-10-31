@@ -253,6 +253,8 @@ AGENT_SHARING_TOOLS = [
     ("anniversary_tool", ["scope", "shared_with"]),
     # 购物清单
     ("shopping_tool", ["scope", "shared_with"]),
+    # 家庭小馆
+    ("menu_tool", ["scope", "shared_with"]),
     # 租房水电
     ("rental_tool", ["scope", "shared_with"]),
 ]

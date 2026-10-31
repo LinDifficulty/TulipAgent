@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/auth-context";
 import { emitDataChange } from "@/lib/data-events";
 import { ChatContainer } from "@/components/chat/chat-container";
 import { ChatHistoryDialog } from "@/components/chat/chat-history-dialog";
+import { WORK_MODULES, type WorkModuleKey } from "@/components/work/work-modules";
 import { EventList } from "@/components/events/event-list";
 import { WeeklyCalendar } from "@/components/events/weekly-calendar";
 import { TodoList } from "@/components/todos/todo-list";
@@ -16,10 +17,15 @@ import { WorkLogList } from "@/components/work-logs/work-log-list";
 import { RentalList } from "@/components/rentals/rental-list";
 import { TaskList } from "@/components/tasks/task-list";
 import { ShoppingList } from "@/components/shopping/shopping-list";
+import { MenuPage } from "@/components/menu/menu-page";
 import { MessageSquare, Briefcase, ArrowLeft, Loader2, History } from "lucide-react";
 import { UserMenu } from "@/components/profile/user-menu";
 
-type WorkView = null | "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks" | "shopping";
+type WorkView = null | WorkModuleKey;
+
+const WORK_TITLES = Object.fromEntries(
+  WORK_MODULES.map((module) => [module.key, module.label])
+) as Record<WorkModuleKey, string>;
 
 const STORAGE_KEY = "tulip_last_session_id";
 
@@ -55,11 +61,10 @@ function WorkContent({
   workView: WorkView;
   onBack: () => void;
 }) {
-  const titles = { events: "日程管理", todos: "待办事项", packages: "快递追踪", anniversaries: "纪念日", worklogs: "工作日志", rentals: "租房水电", tasks: "工作任务", shopping: "购物清单" };
   if (!workView) return null;
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <WorkBackBar title={titles[workView]} onBack={onBack} />
+      <WorkBackBar title={WORK_TITLES[workView]} onBack={onBack} />
       <div className="flex-1 overflow-y-auto p-4 md:p-6 scroll-container">
         {workView === "events" && (
           <div className="space-y-4">
@@ -78,6 +83,7 @@ function WorkContent({
         {workView === "rentals" && <RentalList />}
         {workView === "tasks" && <TaskList />}
         {workView === "shopping" && <ShoppingList />}
+        {workView === "menu" && <MenuPage />}
       </div>
     </div>
   );
@@ -140,6 +146,9 @@ export default function Home() {
     if (workView === "shopping") {
       emitDataChange("shopping");
     }
+    if (workView === "menu") {
+      emitDataChange("menu");
+    }
   }, [workView]);
 
   const handleTabChange = (tab: "chat" | "work") => {
@@ -160,6 +169,10 @@ export default function Home() {
   if (!isAuthenticated) {
     return null;
   }
+
+  // 移动端打开工作台模块时进入沉浸模式：隐藏顶部账号栏和底部导航栏，
+  // 把竖向空间留给模块本身（模块自带的返回栏仍在）
+  const isImmersiveModule = activeTab === "work" && workView !== null;
 
   return (
     <div className="flex h-[100dvh] bg-background relative overflow-hidden">
@@ -243,24 +256,30 @@ export default function Home() {
 
         {/* 移动端 */}
         <div className="md:hidden flex flex-col flex-1 min-h-0 safe-area-top">
-          {/* 移动端顶部用户栏 */}
-          <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-background/80 backdrop-blur-sm shrink-0">
-            <div className="flex items-center gap-2">
-              <UserMenu />
-              <span className="text-sm font-medium text-foreground">
-                {account?.nickname}
-              </span>
+          {/* 移动端顶部用户栏（模块沉浸模式下隐藏） */}
+          {!isImmersiveModule && (
+            <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-background/80 backdrop-blur-sm shrink-0 animate-fade-in">
+              <div className="flex items-center gap-2">
+                <UserMenu />
+                <span className="text-sm font-medium text-foreground">
+                  {account?.nickname}
+                </span>
+              </div>
+              <button
+                onClick={() => setHistoryDialogOpen(true)}
+                className="p-1.5 rounded-lg transition-all text-muted-foreground hover:text-primary"
+                title="聊天记录"
+              >
+                <History className="h-4 w-4" />
+              </button>
             </div>
-            <button
-              onClick={() => setHistoryDialogOpen(true)}
-              className="p-1.5 rounded-lg transition-all text-muted-foreground hover:text-primary"
-              title="聊天记录"
-            >
-              <History className="h-4 w-4" />
-            </button>
-          </div>
+          )}
 
-          <div className="flex-1 min-h-0 overflow-hidden">
+          <div
+            className={`flex-1 min-h-0 overflow-hidden ${
+              isImmersiveModule ? "safe-area-bottom" : ""
+            }`}
+          >
             {activeTab === "chat" && (
               <ChatContainer
                 key={chatKey}
@@ -279,36 +298,38 @@ export default function Home() {
             )}
           </div>
 
-          {/* ===== 移动端底部导航栏 ===== */}
-          <nav className="flex border-t border-border bg-background safe-area-bottom shrink-0 z-20">
-            {NAV_ITEMS.map(({ key, label, icon: Icon }) => (
-              <button
-                key={key}
-                onClick={() => handleTabChange(key)}
-                style={{ touchAction: "manipulation" }}
-                className={`relative flex-1 flex flex-col items-center gap-0.5 py-2.5 text-xs transition-all duration-200 ${
-                  activeTab === key
-                    ? "text-primary"
-                    : "text-muted-foreground"
-                }`}
-              >
-                <Icon
-                  className={`h-5 w-5 transition-all duration-200 ${
-                    activeTab === key ? "scale-110" : ""
-                  }`}
-                />
-                <span className="font-medium">{label}</span>
-                {/* Indicator pill */}
-                <span
-                  className={`absolute bottom-1 h-[3px] rounded-full transition-all duration-300 ${
+          {/* ===== 移动端底部导航栏（模块沉浸模式下隐藏） ===== */}
+          {!isImmersiveModule && (
+            <nav className="flex border-t border-border bg-background safe-area-bottom shrink-0 z-20 animate-fade-in">
+              {NAV_ITEMS.map(({ key, label, icon: Icon }) => (
+                <button
+                  key={key}
+                  onClick={() => handleTabChange(key)}
+                  style={{ touchAction: "manipulation" }}
+                  className={`relative flex-1 flex flex-col items-center gap-0.5 py-2.5 text-xs transition-all duration-200 ${
                     activeTab === key
-                      ? "w-6 bg-primary opacity-100"
-                      : "w-0 opacity-0"
+                      ? "text-primary"
+                      : "text-muted-foreground"
                   }`}
-                />
-              </button>
-            ))}
-          </nav>
+                >
+                  <Icon
+                    className={`h-5 w-5 transition-all duration-200 ${
+                      activeTab === key ? "scale-110" : ""
+                    }`}
+                  />
+                  <span className="font-medium">{label}</span>
+                  {/* Indicator pill */}
+                  <span
+                    className={`absolute bottom-1 h-[3px] rounded-full transition-all duration-300 ${
+                      activeTab === key
+                        ? "w-6 bg-primary opacity-100"
+                        : "w-0 opacity-0"
+                    }`}
+                  />
+                </button>
+              ))}
+            </nav>
+          )}
         </div>
       </main>
 
