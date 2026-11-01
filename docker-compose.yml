@@ -41,6 +41,9 @@ services:
       - NODE_ENV=production
       - PORT=3000
       - HOSTNAME=0.0.0.0
+      # Next.js 把 /files/*（菜品图片）转发到后端容器；
+      # 若 Nginx 已直接代理 /files/ 到后端，此变量不生效也不影响
+      - BACKEND_INTERNAL_URL=http://backend:8000
     depends_on:
       backend:
         condition: service_healthy

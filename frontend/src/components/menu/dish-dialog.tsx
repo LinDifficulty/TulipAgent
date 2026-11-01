@@ -11,6 +11,8 @@ import {
   menuFileUrl,
   type DishData,
 } from "@/lib/api";
+import { prepareImageForUpload } from "@/lib/image-utils";
+import { showToast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { ShareSelector } from "@/components/ui/share-selector";
 import { DISH_CATEGORIES, CATEGORY_STYLES } from "./menu-constants";
@@ -95,22 +97,21 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
     event.target.value = "";
     if (!file) return;
 
-    if (!file.type.startsWith("image/")) {
-      setError("请选择图片文件");
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setError("图片不能超过 5MB");
-      return;
-    }
-
     try {
       setUploading(true);
       setError("");
-      const result = await uploadMenuImage(file);
+      // 手机拍的照片通常几 MB，先压缩到 1MB 以内再上传，
+      // 避免被公网 Nginx 的请求体大小限制直接 413 拒绝
+      const prepared = await prepareImageForUpload(file);
+      const result = await uploadMenuImage(prepared);
       setImageUrl(result.url);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "图片上传失败，请重试");
+      const message =
+        err instanceof Error ? err.message : "图片上传失败，请重试";
+      setError(message);
+      // 上传控件在弹窗顶部、错误段落在最底部，手机上的可视区域可能看不到，
+      // 用全局 Toast 保证失败原因可见
+      showToast(message, "error", 4000);
     } finally {
       setUploading(false);
     }
@@ -174,7 +175,9 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
       onSaved(saved, !isEdit);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存失败，请重试");
+      const message = err instanceof Error ? err.message : "保存失败，请重试";
+      setError(message);
+      showToast(message, "error", 4000);
     } finally {
       setSubmitting(false);
     }
@@ -309,14 +312,14 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
                     )}
                   </div>
                   <p className="text-[11px] text-muted-foreground/60 leading-relaxed">
-                    支持 JPG / PNG / WebP / GIF，不超过 5MB
+                    支持 JPG / PNG / WebP / GIF，大图会自动压缩后上传
                   </p>
                 </div>
               </div>
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp,image/gif"
+                accept="image/*"
                 className="hidden"
                 onChange={handleFileChange}
               />

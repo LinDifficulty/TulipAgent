@@ -1,4 +1,6 @@
 """家庭小馆测试 — 菜单库、点单生成菜单、购物清单与 Agent 工具"""
+from types import SimpleNamespace
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -661,3 +663,163 @@ async def test_agent_menu_tool_flow(menu_accounts, menu_tool_context):
     )
     assert "Agent 菜单（已更新）" in result
     assert "番茄炒蛋" in result
+
+
+# ==================== 图片上传 ====================
+
+# 只校验文件头，后端按魔数识别格式，不要求完整的图片文件
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 128
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 128
+GIF_BYTES = b"GIF89a" + b"\x00" * 128
+_WEBP_PAYLOAD = b"WEBP" + b"\x00" * 128
+WEBP_BYTES = b"RIFF" + len(_WEBP_PAYLOAD).to_bytes(4, "little") + _WEBP_PAYLOAD
+# RIFF 容器但不是 WebP（WAV），应被拒绝
+WAVE_BYTES = b"RIFF" + (128).to_bytes(4, "little") + b"WAVE" + b"\x00" * 128
+
+
+def _patch_files_dir(monkeypatch, tmp_path):
+    """把上传目录指到临时目录，避免污染 ./data/files"""
+    from backend.app.routers import menu as menu_router
+
+    monkeypatch.setattr(
+        menu_router,
+        "get_settings",
+        lambda: SimpleNamespace(FILES_DIR=str(tmp_path)),
+    )
+    return menu_router
+
+
+@pytest.mark.asyncio
+async def test_upload_image_detects_format_from_magic_bytes(
+    client: AsyncClient, menu_accounts, tmp_path, monkeypatch
+):
+    """安卓端常把 MIME 报成 octet-stream/text-plain，应按文件头正常接收"""
+    _patch_files_dir(monkeypatch, tmp_path)
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("photo.jpg", JPEG_BYTES, "application/octet-stream")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["url"].startswith("/files/menu/")
+    assert body["url"].endswith(".jpg")
+    assert (tmp_path / "menu" / body["filename"]).read_bytes() == JPEG_BYTES
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("photo.png", PNG_BYTES, "text/plain")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["url"].endswith(".png")
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("photo.webp", WEBP_BYTES, "image/jpg")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["url"].endswith(".webp")
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("photo.gif", GIF_BYTES, "application/octet-stream")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["url"].endswith(".gif")
+
+
+@pytest.mark.asyncio
+async def test_upload_image_rejects_riff_without_webp(
+    client: AsyncClient, menu_accounts, tmp_path, monkeypatch
+):
+    """RIFF 容器（如 WAV）不能仅凭 RIFF 头就当成 WebP"""
+    _patch_files_dir(monkeypatch, tmp_path)
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("sound.webp", WAVE_BYTES, "image/webp")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 415
+
+
+@pytest.mark.asyncio
+async def test_upload_image_rejects_non_image(
+    client: AsyncClient, menu_accounts, tmp_path, monkeypatch
+):
+    _patch_files_dir(monkeypatch, tmp_path)
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("fake.jpg", b"not an image at all", "image/jpeg")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 415
+    assert "只支持" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_upload_image_rejects_empty_file(
+    client: AsyncClient, menu_accounts, tmp_path, monkeypatch
+):
+    _patch_files_dir(monkeypatch, tmp_path)
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("empty.jpg", b"", "image/jpeg")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_upload_image_rejects_oversized_file(
+    client: AsyncClient, menu_accounts, tmp_path, monkeypatch
+):
+    menu_router = _patch_files_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(menu_router, "MAX_UPLOAD_BYTES", 100)
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("big.jpg", JPEG_BYTES + b"\x00" * 200, "image/jpeg")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_upload_image_size_boundary(
+    client: AsyncClient, menu_accounts, tmp_path, monkeypatch
+):
+    """恰好等于上限应接受，多 1 字节应 413"""
+    menu_router = _patch_files_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(menu_router, "MAX_UPLOAD_BYTES", 100)
+    exact = b"\xff\xd8\xff" + b"\x00" * 97  # 100 字节
+    assert len(exact) == 100
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("exact.jpg", exact, "image/jpeg")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 200, response.text
+
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("over.jpg", exact + b"\x00", "image/jpeg")},
+        headers=auth("menu_admin"),
+    )
+    assert response.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_upload_image_requires_auth(client: AsyncClient):
+    response = await client.post(
+        "/api/menu/upload",
+        files={"file": ("photo.jpg", JPEG_BYTES, "image/jpeg")},
+    )
+    assert response.status_code == 401

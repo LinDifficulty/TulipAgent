@@ -279,8 +279,10 @@ server {
     listen 80;
     server_name your-domain.com;
 
-    # 上传文件大小限制
-    client_max_body_size 50m;
+    # 上传文件大小限制。后端菜品图片上限 10MB，
+    # 前端上传前会先把手机照片压缩到 1MB 以内，这里留足余量即可。
+    # ⚠️ Nginx 默认只有 1m，不放开会导致手机照片上传直接返回 413。
+    client_max_body_size 12m;
 
     # 前端静态资源
     location / {
@@ -301,12 +303,27 @@ server {
         proxy_read_timeout 120s;
     }
 
+    # 上传的菜品图片（后端 /files 静态目录）。
+    # 旧版前端没有 /files 代理，必须配置这一段才能显示图片；
+    # 新版前端也会经 BACKEND_INTERNAL_URL 在 Next.js 内部转发，
+    # 这里直接转发只是少一层代理，二者不冲突。
+    location /files/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
     # 健康检查
     location /health {
         proxy_pass http://127.0.0.1:8000;
     }
 }
 ```
+
+> 修改后执行 `nginx -t && nginx -s reload` 生效。
 
 > 配置 HTTPS 可使用 `certbot` + Let's Encrypt 免费证书，此处不再展开。
 
@@ -319,6 +336,32 @@ server {
 ### Q: 后端日志显示 LLM API 超时/连不上
 
 **A:** 检查 API Key 是否正确、网络是否能访问对应的 API 地址。使用 Ollama 时注意容器内需用 `host.docker.internal` 而非 `localhost`。
+
+### Q: 手机上（含安卓 App）上传菜品图片失败
+
+**A:** 依次检查：
+
+1. **Nginx 请求体限制（最常见）**：Nginx 默认 `client_max_body_size 1m`，手机照片通常 2MB 以上，请求在到达后端前就被 `413 Request Entity Too Large` 拒绝。在 `server` 块中设置 `client_max_body_size 12m;`，执行 `nginx -t && nginx -s reload`。
+2. 前端上传前会自动把图片压缩到 1MB 以内（`frontend/src/lib/image-utils.ts`）；若仍失败，页面会显示具体原因（HTTP 状态码 / 后端返回的 detail）。
+3. 如果后端 8000 端口直接暴露给公网（不经 Nginx），则不受此项影响，按前端提示排查即可。
+
+### Q: 菜品上传成功但图片显示不出来
+
+**A:** 先确认 `/files/` 由谁处理。用一条**已上传**的菜品图片地址（数据库里 `image_url` 形如 `/files/menu/<uuid>.jpg`）检查：
+
+```bash
+curl -I http://你的地址/files/menu/<实际文件名>.jpg
+```
+
+- `Content-Type: image/...`：正常；
+- `Content-Type: text/html` 的 404：请求落到了 Next.js，且前端还没有 `/files` 转发（旧版前端）；
+- `Content-Type: application/json` 的 404：请求已到后端，但文件不存在（文件名写错或数据目录没挂载）；
+- 注意：请求**不存在**的文件时，两种转发方式都会返回 404（`text/plain` 或 `application/json`），不能只凭 404 判断“没转发”。
+
+修复方式（任选其一）：
+
+- Nginx 增加 `location /files/ { proxy_pass http://127.0.0.1:8000; }`（见上方示例）；
+- 重新部署新版前端：Next.js 会用 `BACKEND_INTERNAL_URL`（Docker Compose 已配置为 `http://backend:8000`）在内部转发 `/files/*`。
 
 ### Q: 如何更新到最新版本？
 

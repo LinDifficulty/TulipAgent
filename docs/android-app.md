@@ -104,6 +104,12 @@ npm run android:build    # 命令行构建 debug APK
 - Web 端登录态存在 WebView 的 localStorage（按 origin 隔离）；服务地址变更 = 登录态失效，
   重新输入令牌即可。
 - 硬件返回键默认按 WebView 历史返回，历史为空时退出 App。
+- 菜品图片上传：前端会先把手机照片压缩到 1MB 以内再上传（`frontend/src/lib/image-utils.ts`），
+  避免被 Nginx 默认的 `client_max_body_size 1m` 以 413 拒绝；后端按文件头识别图片格式，
+  不依赖安卓返回的 MIME。还需要让 `/files/` 能访问到后端：Nginx 直接转发，或使用新版前端
+  （经 `BACKEND_INTERNAL_URL` 在 Next.js 内部转发），详见
+  [docker-deployment.md](docker-deployment.md#nginx-反向代理可选)。
+  暂不支持 HEIC / HEIF 相册格式，选择时会提示切换为 JPG（或在相机设置中关闭「高效图片」）。
 - 当前为明文 HTTP 部署，token 与聊天数据在公网以明文传输，建议尽快配置域名 + HTTPS。
 
 ## 更新流程

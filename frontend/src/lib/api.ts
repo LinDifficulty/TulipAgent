@@ -1267,10 +1267,26 @@ export async function uploadMenuImage(
     method: "POST",
     headers,
     body: formData,
+  }).catch((error: unknown) => {
+    if (error instanceof Error && error.message === "认证已过期，请重新登录") {
+      throw error;
+    }
+    throw new Error("网络连接失败，请检查网络后重试");
   });
   if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(menuApiError(err, "上传图片失败"));
+    if (response.status === 413) {
+      throw new Error("图片太大，服务器拒绝上传，请换一张图片");
+    }
+    // 反向代理（如 Nginx 的 413/502）会返回 HTML，解析 JSON 会失败，
+    // 这里先取文本再尝试解析，至少能带上 HTTP 状态码
+    const text = await response.text().catch(() => "");
+    let err: unknown = {};
+    try {
+      err = text ? JSON.parse(text) : {};
+    } catch {
+      err = {};
+    }
+    throw new Error(menuApiError(err, `上传图片失败（HTTP ${response.status}）`));
   }
   return response.json();
 }

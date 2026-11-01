@@ -27,13 +27,26 @@ from .shopping import ShoppingItemResponse
 
 router = APIRouter(prefix="/api/menu", tags=["menu"])
 
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-ALLOWED_IMAGE_TYPES = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-}
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+# 按文件头识别真实格式，不依赖客户端上报的 Content-Type：
+# 安卓 WebView / 部分相册应用会给出 application/octet-stream、image/jpg 等，
+# 只信 MIME 会导致手机端上传被 415 拒绝。
+IMAGE_SIGNATURES = (
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"GIF87a", ".gif"),
+    (b"GIF89a", ".gif"),
+)
+
+
+def _detect_image_ext(contents: bytes) -> Optional[str]:
+    """返回文件头对应的扩展名，无法识别时返回 None"""
+    for signature, ext in IMAGE_SIGNATURES:
+        if contents.startswith(signature):
+            return ext
+    if contents[:4] == b"RIFF" and contents[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 # ==================== 请求/响应模型 ====================
@@ -473,15 +486,21 @@ async def upload_image(
     account: Account = Depends(get_current_account),
 ):
     """上传菜品图片，返回可直接访问的相对地址"""
-    ext = ALLOWED_IMAGE_TYPES.get((file.content_type or "").lower())
-    if ext is None:
-        raise HTTPException(status_code=415, detail="只支持 JPG / PNG / WebP / GIF 图片")
-
     contents = await file.read(MAX_UPLOAD_BYTES + 1)
     if not contents:
         raise HTTPException(status_code=422, detail="图片内容不能为空")
     if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="图片不能超过 5MB")
+        raise HTTPException(
+            status_code=413,
+            detail=f"图片不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB",
+        )
+
+    ext = _detect_image_ext(contents)
+    if ext is None:
+        raise HTTPException(
+            status_code=415,
+            detail="只支持 JPG / PNG / WebP / GIF 图片（无法识别文件内容）",
+        )
 
     settings = get_settings()
     target_dir = Path(settings.FILES_DIR) / "menu"
