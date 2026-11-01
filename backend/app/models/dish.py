@@ -9,7 +9,11 @@ from ..database import Base
 
 
 class Dish(Base):
-    """菜单库中的一道菜，支持共享"""
+    """菜单库中的一道菜 — 只归属家庭组，不绑定用户。
+
+    组内所有账号都可以上传，也都可以修改/删除任何一道菜；
+    `created_by` 只记录上传者，不参与权限判断。
+    """
     __tablename__ = "dishes"
     __table_args__ = (
         Index("ix_dishes_group_category", "group_id", "category"),
@@ -31,13 +35,12 @@ class Dish(Base):
     # 是否可点：下架后不在点菜页展示，但历史菜单不受影响
     available: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
-    # 可见范围：personal=仅自己可见, shared=组内/指定用户共享
-    scope: Mapped[str] = mapped_column(String(20), default="shared")
-    # 指定共享用户 ID 列表 (JSON 数组字符串)
-    shared_with: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-
+    # 上传者账号 ID，仅作记录，不参与可见性/修改权限判断
     created_by: Mapped[str] = mapped_column(String(50), nullable=False)
-    group_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("user_groups.id"), nullable=True)
+    # 菜品只归属家庭组：同组成员可见、可改
+    group_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("user_groups.id"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 

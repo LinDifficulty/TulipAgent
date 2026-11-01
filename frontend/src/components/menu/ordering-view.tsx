@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { QuantityStepper } from "./quantity-stepper";
 import { OrderRecordsDialog } from "./order-records-dialog";
+import { useBackHandler } from "@/lib/back-navigation";
 import { CATEGORY_LABELS, DISH_CATEGORIES } from "./menu-constants";
 import {
   ChevronDown,
@@ -92,6 +93,15 @@ export function OrderingView({
     });
     return result;
   }, [cart, availableDishes]);
+
+  // 安卓返回键：先收起已选菜品面板
+  useBackHandler(() => {
+    if (cartOpen && cartItems.length > 0) {
+      setCartOpen(false);
+      return true;
+    }
+    return false;
+  });
 
   const cartPortions = cartItems.reduce((sum, item) => sum + item.quantity, 0);
   const showCartPanel = cartOpen && cartItems.length > 0;

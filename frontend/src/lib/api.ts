@@ -1158,8 +1158,7 @@ export interface DishData {
   ingredients: DishIngredient[];
   tags: string[];
   available: boolean;
-  scope: string;
-  shared_with?: string[];
+  /** 上传者，仅作记录；菜品按家庭组共享，任何家庭成员都能管理 */
   created_by: string;
   group_id?: number | null;
   created_at: string;
@@ -1174,8 +1173,6 @@ export interface DishInput {
   ingredients?: DishIngredient[];
   tags?: string[];
   available?: boolean;
-  scope?: string;
-  shared_with?: string[];
 }
 
 export interface DishUpdateInput {
@@ -1186,8 +1183,6 @@ export interface DishUpdateInput {
   ingredients?: DishIngredient[];
   tags?: string[];
   available?: boolean;
-  scope?: string;
-  shared_with?: string[] | null;
 }
 
 export async function getDishes(params?: {

@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Noto_Sans_SC } from "next/font/google";
 import { AuthProvider } from "@/contexts/auth-context";
 import { Toaster } from "@/components/ui/toaster";
+import { BackBridge } from "@/components/system/back-bridge";
 import "highlight.js/styles/github.css";
 import "./globals.css";
 
@@ -40,6 +41,7 @@ export default function RootLayout({
         className={`${notoSansSC.className}`}
       >
         <AuthProvider>{children}</AuthProvider>
+        <BackBridge />
         <Toaster />
       </body>
     </html>

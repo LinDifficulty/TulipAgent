@@ -483,3 +483,509 @@ async def test_agent_shopping_add_list_update(setup_accounts, agent_tool_context
     async with AsyncSession(test_engine) as session:
         item = await session.get(ShoppingItem, item_id)
         assert item.notes == "5个"
+
+
+# ==================== Agent 工具健壮性（参数校验 / 日期解析） ====================
+
+
+@pytest.mark.asyncio
+async def test_agent_rejects_invalid_scope(setup_accounts, agent_tool_context):
+    """无效可见范围应返回中文错误，而不是写入脏数据"""
+    from backend.app.agent.tools import todo_tool
+
+    agent_tool_context.set("1", 1)
+    result = await todo_tool.ainvoke(
+        {"action": "add", "title": "无效范围", "scope": "private"}
+    )
+    assert "❌" in result
+    assert "可见范围" in result
+
+
+@pytest.mark.asyncio
+async def test_agent_rejects_invalid_datetime(setup_accounts, agent_tool_context):
+    """自然语言/错误格式的日期应返回友好提示，不让工具抛异常"""
+    from backend.app.agent.tools import schedule_tool
+
+    agent_tool_context.set("1", 1)
+    result = await schedule_tool.ainvoke(
+        {"action": "create", "title": "格式错误", "start_time": "明天上午"}
+    )
+    assert "❌" in result
+    assert "开始时间" in result
+
+
+@pytest.mark.asyncio
+async def test_agent_rejects_unknown_shared_nickname(
+    setup_accounts, agent_tool_context
+):
+    """昵称找不到时应报错，不能悄悄退化成组内共享"""
+    from backend.app.agent.tools import todo_tool
+    from backend.app.models.todo import Todo
+
+    agent_tool_context.set("1", 1)
+    result = await todo_tool.ainvoke(
+        {"action": "add", "title": "找不到人", "shared_with": "不存在的人"}
+    )
+    assert "未找到共享成员" in result
+
+    async with AsyncSession(test_engine) as session:
+        todo = await session.scalar(
+            select(Todo).where(Todo.title == "找不到人")
+        )
+        assert todo is None
+
+
+@pytest.mark.asyncio
+async def test_agent_targeted_share_to_personal_clears_shared_with(
+    setup_accounts, agent_tool_context
+):
+    """指定共享改为个人时，必须清空 shared_with（否则旧成员仍可见）"""
+    from backend.app.agent.tools import schedule_tool
+    from backend.app.models.event import Event
+
+    agent_tool_context.set("1", 1)
+    await schedule_tool.ainvoke(
+        {
+            "action": "create",
+            "title": "指定共享事件",
+            "start_time": "2026-08-20 10:00",
+            "shared_with": "2",
+        }
+    )
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.scalar(
+            select(Event).where(Event.title == "指定共享事件")
+        )
+        assert event.shared_with == '["2"]'
+        event_id = event.id
+
+    result = await schedule_tool.ainvoke(
+        {"action": "update", "event_id": event_id, "scope": "personal"}
+    )
+    assert "已更新" in result
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.get(Event, event_id)
+        assert event.scope == "personal"
+        assert event.shared_with is None
+        assert event.group_id is None
+
+    # 之前被指定共享的成员不应再看到
+    agent_tool_context.set("2", 1)
+    listed = await schedule_tool.ainvoke(
+        {"action": "list", "start_date": "2026-08-20", "end_date": "2026-08-20"}
+    )
+    assert "指定共享事件" not in listed
+
+
+@pytest.mark.asyncio
+async def test_agent_schedule_all_day(setup_accounts, agent_tool_context):
+    """日程工具支持全天事件，并在列表里标记为全天"""
+    from backend.app.agent.tools import schedule_tool
+    from backend.app.models.event import Event
+
+    agent_tool_context.set("1", 1)
+    result = await schedule_tool.ainvoke(
+        {
+            "action": "create",
+            "title": "团建",
+            "start_time": "2026-08-20 09:00",
+            "all_day": True,
+        }
+    )
+    assert "已创建事件" in result
+
+    async with AsyncSession(test_engine) as session:
+        event = await session.scalar(select(Event).where(Event.title == "团建"))
+        assert event.all_day is True
+
+    listed = await schedule_tool.ainvoke(
+        {"action": "list", "start_date": "2026-08-20", "end_date": "2026-08-20"}
+    )
+    assert "全天 - 团建" in listed
+
+
+# ==================== Agent 工具字段/能力补齐 ====================
+
+
+@pytest.mark.asyncio
+async def test_agent_package_update_phone(
+    setup_accounts, agent_tool_context, monkeypatch
+):
+    """快递工具 update 应真正写入 phone（此前参数被忽略）"""
+    import backend.app.agent.tools as agent_tools
+    from backend.app.models.package import Package
+
+    async def fake_detect(tracking_number):
+        return "shunfeng", "顺丰速运"
+
+    async def fake_refresh(carrier_code, tracking_number, phone):
+        return {"status": "运输中", "last_update": "已揽收", "tracking_info": []}
+
+    monkeypatch.setattr(agent_tools, "detect_carrier", fake_detect)
+    monkeypatch.setattr(agent_tools, "refresh_package_status", fake_refresh)
+
+    agent_tool_context.set("1", 1)
+    result = await agent_tools.package_tool.ainvoke(
+        {"action": "add", "tracking_number": "SF123456", "item_name": "耳机"}
+    )
+    assert "已添加快递" in result
+
+    async with AsyncSession(test_engine) as session:
+        package = await session.scalar(
+            select(Package).where(Package.tracking_number == "SF123456")
+        )
+        package_id = package.id
+
+    result = await agent_tools.package_tool.ainvoke(
+        {"action": "update", "package_id": package_id, "phone": "13800000000"}
+    )
+    assert "手机号" in result
+
+    async with AsyncSession(test_engine) as session:
+        package = await session.get(Package, package_id)
+        assert package.phone == "13800000000"
+
+
+@pytest.mark.asyncio
+async def test_agent_rental_update_duplicate_date(
+    setup_accounts, agent_tool_context
+):
+    """抄表日期改成已存在的日期时，返回可读提示而不是 IntegrityError"""
+    from datetime import date
+
+    from backend.app.agent.tools import rental_tool
+    from backend.app.models.rental import MeterReading
+
+    agent_tool_context.set("1", 1)
+    for reading_date in ("2026-08-20", "2026-08-21"):
+        result = await rental_tool.ainvoke(
+            {
+                "action": "add_reading",
+                "reading_date": reading_date,
+                "electricity_reading": 100,
+                "cold_water_reading": 10,
+                "hot_water_reading": 5,
+            }
+        )
+        assert "已记录" in result
+
+    async with AsyncSession(test_engine) as session:
+        reading = await session.scalar(
+            select(MeterReading).where(MeterReading.reading_date == date(2026, 8, 21))
+        )
+        reading_id = reading.id
+
+    result = await rental_tool.ainvoke(
+        {
+            "action": "update_reading",
+            "reading_id": reading_id,
+            "reading_date": "2026-08-20",
+        }
+    )
+    assert "已有抄表记录" in result
+
+
+@pytest.mark.asyncio
+async def test_agent_anniversary_lunar_and_monthly(
+    setup_accounts, agent_tool_context
+):
+    """纪念日工具支持日历类型和每月重复"""
+    from backend.app.agent.tools import anniversary_tool
+    from backend.app.models.anniversary import Anniversary
+
+    agent_tool_context.set("1", 1)
+    result = await anniversary_tool.ainvoke(
+        {
+            "action": "add",
+            "title": "农历纪念日",
+            "date": "2026-09-25",
+            "calendar_type": "lunar",
+            "repeat_rule": "monthly",
+        }
+    )
+    assert "已添加纪念日" in result
+
+    async with AsyncSession(test_engine) as session:
+        anniversary = await session.scalar(
+            select(Anniversary).where(Anniversary.title == "农历纪念日")
+        )
+        assert anniversary.calendar_type == "lunar"
+        assert anniversary.repeat_rule == "monthly"
+
+    listed = await anniversary_tool.ainvoke({"action": "list"})
+    assert "农历纪念日" in listed
+    assert "农历" in listed
+    assert "每月" in listed
+
+
+@pytest.mark.asyncio
+async def test_agent_memory_update(setup_accounts, agent_tool_context):
+    """长期记忆支持修改（与 REST API 对齐）"""
+    from backend.app.agent.tools import memory_tool
+    from backend.app.models.memory import Memory
+
+    agent_tool_context.set("1", 1)
+    await memory_tool.ainvoke(
+        {"action": "save", "content": "喜欢咖啡", "category": "habit"}
+    )
+
+    async with AsyncSession(test_engine) as session:
+        memory = await session.scalar(
+            select(Memory).where(Memory.content == "喜欢咖啡")
+        )
+        memory_id = memory.id
+
+    result = await memory_tool.ainvoke(
+        {"action": "update", "memory_id": memory_id, "content": "喜欢美式咖啡"}
+    )
+    assert "已更新记忆" in result
+
+    async with AsyncSession(test_engine) as session:
+        memory = await session.get(Memory, memory_id)
+        assert memory.content == "喜欢美式咖啡"
+
+
+@pytest.mark.asyncio
+async def test_agent_menu_dish_rejects_personal_scope(
+    setup_accounts, agent_tool_context
+):
+    """菜品只按家庭组共享，Agent 不应悄悄忽略个人/指定共享请求"""
+    from backend.app.agent.tools import menu_tool
+    from backend.app.models.dish import Dish
+
+    agent_tool_context.set("1", 1)
+    result = await menu_tool.ainvoke(
+        {"action": "add_dish", "name": "私房菜", "scope": "personal"}
+    )
+    assert "❌" in result
+    assert "家庭组" in result
+
+    async with AsyncSession(test_engine) as session:
+        dish = await session.scalar(select(Dish).where(Dish.name == "私房菜"))
+        assert dish is None
+
+
+@pytest.mark.asyncio
+async def test_agent_personal_item_shared_by_shared_with_only(
+    setup_accounts, agent_tool_context
+):
+    """个人待办只传 shared_with 时，应自动切换为指定共享"""
+    from backend.app.agent.tools import todo_tool
+    from backend.app.models.todo import Todo
+
+    agent_tool_context.set("1", 1)
+    await todo_tool.ainvoke(
+        {"action": "add", "title": "先私有后共享", "scope": "personal"}
+    )
+
+    async with AsyncSession(test_engine) as session:
+        todo = await session.scalar(
+            select(Todo).where(Todo.title == "先私有后共享")
+        )
+        todo_id = todo.id
+
+    result = await todo_tool.ainvoke(
+        {"action": "update", "todo_id": todo_id, "shared_with": "2"}
+    )
+    assert "已更新" in result
+
+    async with AsyncSession(test_engine) as session:
+        todo = await session.get(Todo, todo_id)
+        assert todo.scope == "shared"
+        assert todo.shared_with == '["2"]'
+        assert todo.group_id is None
+
+
+# ==================== 日程 / 任务 REST 共享（AI 工具能力落地） ====================
+
+
+@pytest.mark.asyncio
+async def test_events_rest_sharing_visibility_and_permissions(
+    client_with_auth: AsyncClient, setup_accounts
+):
+    """日程 REST API 支持共享：工具设置的共享范围在界面同样可见"""
+    client = client_with_auth
+    user1 = {"Authorization": "Bearer token_user1"}
+    user2 = {"Authorization": "Bearer token_user2"}
+    user3 = {"Authorization": "Bearer token_user3"}
+
+    # 默认创建即组内共享
+    resp = await client.post(
+        "/api/events/",
+        json={"title": "家庭聚餐", "start_time": "2026-08-20 10:00"},
+        headers=user1,
+    )
+    assert resp.status_code == 200, resp.text
+    event = resp.json()
+    assert event["scope"] == "shared"
+    assert event["shared_with"] == []
+    assert event["group_id"] == 1
+    assert event["created_by"] == "1"
+    event_id = event["id"]
+
+    # 同组成员可见，可查看详情，但不能修改别人的日程
+    resp = await client.get("/api/events/", headers=user2)
+    assert any(item["id"] == event_id for item in resp.json())
+    assert (await client.get(f"/api/events/{event_id}", headers=user2)).status_code == 200
+    assert (
+        await client.put(
+            f"/api/events/{event_id}", json={"title": "抢改"}, headers=user2
+        )
+    ).status_code == 403
+
+    # 未分组用户不可见
+    resp = await client.get("/api/events/", headers=user3)
+    assert all(item["id"] != event_id for item in resp.json())
+
+    # 个人日程对同组不可见
+    resp = await client.post(
+        "/api/events/",
+        json={
+            "title": "私人日程",
+            "start_time": "2026-08-20 10:00",
+            "scope": "personal",
+        },
+        headers=user1,
+    )
+    personal_id = resp.json()["id"]
+    resp = await client.get("/api/events/", headers=user2)
+    assert all(item["id"] != personal_id for item in resp.json())
+
+    # 指定共享只对目标成员可见
+    resp = await client.post(
+        "/api/events/",
+        json={
+            "title": "只给用户2",
+            "start_time": "2026-08-20 10:00",
+            "shared_with": ["2"],
+        },
+        headers=user1,
+    )
+    targeted = resp.json()
+    assert targeted["shared_with"] == ["2"]
+    assert targeted["group_id"] is None
+    resp = await client.get("/api/events/", headers=user2)
+    assert any(item["id"] == targeted["id"] for item in resp.json())
+    resp = await client.get("/api/events/", headers=user3)
+    assert all(item["id"] != targeted["id"] for item in resp.json())
+
+
+@pytest.mark.asyncio
+async def test_tasks_rest_sharing_and_agent_tool_consistency(
+    client_with_auth: AsyncClient, setup_accounts, agent_tool_context
+):
+    """任务 REST API 支持共享，且 Agent 工具能看到界面创建的任务"""
+    client = client_with_auth
+    user1 = {"Authorization": "Bearer token_user1"}
+    user2 = {"Authorization": "Bearer token_user2"}
+
+    resp = await client.post(
+        "/api/tasks/",
+        json={"content": "一起整理房间"},
+        headers=user1,
+    )
+    assert resp.status_code == 200, resp.text
+    task = resp.json()
+    assert task["scope"] == "shared"
+    assert task["shared_with"] == []
+    assert task["group_id"] == 1
+    assert task["created_by"] == "1"
+    task_id = task["id"]
+
+    # 同组成员可见、可读，但不能修改
+    resp = await client.get("/api/tasks/", headers=user2)
+    assert any(item["id"] == task_id for item in resp.json())
+    assert (await client.get(f"/api/tasks/{task_id}", headers=user2)).status_code == 200
+    assert (
+        await client.put(
+            f"/api/tasks/{task_id}", json={"progress": 50}, headers=user2
+        )
+    ).status_code == 403
+
+    # Agent 工具也能看到这条共享任务
+    from backend.app.agent.tools import task_tool
+
+    agent_tool_context.set("2", 1)
+    listed = await task_tool.ainvoke({"action": "list"})
+    assert "一起整理房间" in listed
+
+    # 个人任务对同组不可见
+    resp = await client.post(
+        "/api/tasks/",
+        json={"content": "私人任务", "scope": "personal"},
+        headers=user1,
+    )
+    personal_id = resp.json()["id"]
+    resp = await client.get("/api/tasks/", headers=user2)
+    assert all(item["id"] != personal_id for item in resp.json())
+
+
+@pytest.mark.asyncio
+async def test_events_rest_scope_switch_clears_shared_with(
+    client_with_auth: AsyncClient, setup_accounts
+):
+    """日程从指定共享改为个人时，必须清空 shared_with"""
+    client = client_with_auth
+    user1 = {"Authorization": "Bearer token_user1"}
+    user2 = {"Authorization": "Bearer token_user2"}
+
+    resp = await client.post(
+        "/api/events/",
+        json={
+            "title": "先指定后个人",
+            "start_time": "2026-08-20 10:00",
+            "shared_with": ["2"],
+        },
+        headers=user1,
+    )
+    event_id = resp.json()["id"]
+    assert resp.json()["shared_with"] == ["2"]
+
+    resp = await client.put(
+        f"/api/events/{event_id}",
+        json={"scope": "personal"},
+        headers=user1,
+    )
+    assert resp.status_code == 200, resp.text
+    updated = resp.json()
+    assert updated["scope"] == "personal"
+    assert updated["shared_with"] == []
+    assert updated["group_id"] is None
+
+    resp = await client.get("/api/events/", headers=user2)
+    assert all(item["id"] != event_id for item in resp.json())
+
+
+@pytest.mark.asyncio
+async def test_tasks_rest_scope_switch_clears_shared_with(
+    client_with_auth: AsyncClient, setup_accounts
+):
+    """任务从指定共享改为个人时，必须清空 shared_with"""
+    client = client_with_auth
+    user1 = {"Authorization": "Bearer token_user1"}
+    user2 = {"Authorization": "Bearer token_user2"}
+
+    resp = await client.post(
+        "/api/tasks/",
+        json={"content": "先指定后个人", "shared_with": ["2"]},
+        headers=user1,
+    )
+    task_id = resp.json()["id"]
+    assert resp.json()["shared_with"] == ["2"]
+
+    resp = await client.put(
+        f"/api/tasks/{task_id}",
+        json={"scope": "personal"},
+        headers=user1,
+    )
+    assert resp.status_code == 200, resp.text
+    updated = resp.json()
+    assert updated["scope"] == "personal"
+    assert updated["shared_with"] == []
+    assert updated["group_id"] is None
+
+    resp = await client.get("/api/tasks/", headers=user2)
+    assert all(item["id"] != task_id for item in resp.json())
+

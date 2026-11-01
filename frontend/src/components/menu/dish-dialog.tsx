@@ -14,7 +14,6 @@ import {
 import { prepareImageForUpload } from "@/lib/image-utils";
 import { showToast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
-import { ShareSelector } from "@/components/ui/share-selector";
 import { DISH_CATEGORIES, CATEGORY_STYLES } from "./menu-constants";
 import {
   ImagePlus,
@@ -56,8 +55,6 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
   ]);
   const [tagsInput, setTagsInput] = useState("");
   const [available, setAvailable] = useState(true);
-  const [scope, setScope] = useState("shared");
-  const [sharedWith, setSharedWith] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -80,8 +77,6 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
     );
     setTagsInput(dish?.tags?.join(" ") ?? "");
     setAvailable(dish?.available ?? true);
-    setScope(dish?.scope ?? "shared");
-    setSharedWith(dish?.shared_with ?? []);
     setUploading(false);
     setSubmitting(false);
     setError("");
@@ -162,8 +157,6 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
       ingredients: cleanedIngredients,
       tags,
       available,
-      scope,
-      shared_with: scope === "shared" ? sharedWith : [],
     };
 
     try {
@@ -436,12 +429,14 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
               </button>
             </div>
 
-            <ShareSelector
-              scope={scope}
-              sharedWith={sharedWith}
-              onScopeChange={setScope}
-              onSharedWithChange={setSharedWith}
-            />
+            <div className="rounded-lg border border-border/60 bg-muted/20 px-3.5 py-3">
+              <p className="text-sm font-medium text-foreground">
+                家庭共享菜单库
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                菜品只属于家庭组，家里任何人都可以上传、修改和下架。
+              </p>
+            </div>
 
             {error && (
               <p className="text-sm text-destructive font-medium">{error}</p>

@@ -1,4 +1,8 @@
-"""家庭小馆业务逻辑 — 菜单库、点单快照、购物清单生成，供 router 和 agent 工具共用"""
+"""家庭小馆业务逻辑 — 菜单库、点单快照、购物清单生成，供 router 和 agent 工具共用
+
+菜单库菜品只归属家庭组（不绑定用户），同组任何人都可以上传和修改；
+点单生成的菜单仍支持 personal / shared / 指定共享。
+"""
 import json
 import re
 import unicodedata
@@ -12,7 +16,7 @@ from ..models.account import Account
 from ..models.dish import Dish
 from ..models.dish_order import DishOrder, DishOrderItem
 from ..models.shopping import ShoppingItem
-from ..sharing_utils import build_access_filter
+from ..sharing_utils import build_access_filter, build_group_only_filter
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 
@@ -283,18 +287,17 @@ def _merge_snapshots(snapshots: list[dict]) -> list[dict]:
 
 async def _visible_dishes(
     session: AsyncSession,
-    account_id: str,
     group_id: Optional[int],
 ) -> list[Dish]:
+    """菜单库是家庭组共享的：同组所有成员看到的是同一份菜单"""
     result = await session.execute(
-        select(Dish).where(build_access_filter(Dish, account_id, group_id))
+        select(Dish).where(build_group_only_filter(Dish, group_id))
     )
     return list(result.scalars().all())
 
 
 async def resolve_order_items(
     session: AsyncSession,
-    account_id: str,
     group_id: Optional[int],
     raw_items: Optional[list[Any]],
 ) -> list[dict]:
@@ -308,7 +311,7 @@ async def resolve_order_items(
     if len(raw_items) > MAX_ORDER_LINES:
         raise MenuServiceError(f"一份菜单最多 {MAX_ORDER_LINES} 道菜")
 
-    dishes = await _visible_dishes(session, account_id, group_id)
+    dishes = await _visible_dishes(session, group_id)
     by_id = {dish.id: dish for dish in dishes}
     # 同名的下架菜也记录下来，用于给出更准确的提示
     by_name: dict[str, Dish] = {}
@@ -379,7 +382,7 @@ async def create_order(
     shared_with_json: Optional[str] = None,
 ) -> tuple[DishOrder, list[DishOrderItem]]:
     """创建一次点单（生成菜单）"""
-    snapshots = await resolve_order_items(session, account_id, group_id, raw_items)
+    snapshots = await resolve_order_items(session, group_id, raw_items)
 
     clean_title = (title or "").strip() or default_order_title()
     if len(clean_title) > 100:
@@ -449,7 +452,7 @@ async def append_order_items(
     group_id: Optional[int],
 ) -> list[DishOrderItem]:
     """继续往菜单里加菜；同名同备注的菜合并数量"""
-    snapshots = await resolve_order_items(session, account_id, group_id, raw_items)
+    snapshots = await resolve_order_items(session, group_id, raw_items)
     existing_by_key: dict[tuple[str, Optional[str]], DishOrderItem] = {}
     for item in items:
         key = (

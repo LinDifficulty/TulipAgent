@@ -23,14 +23,17 @@ def auth(token: str) -> dict[str, str]:
 
 @pytest.fixture
 async def menu_accounts(db_session: AsyncSession):
-    """点菜测试账户：同组管理员/成员、无组用户、外组管理员"""
+    """点菜测试账户：同组管理员/成员、无组用户、外组管理员、其他家庭"""
     db_session.add(UserGroup(id=1, name="点菜测试组"))
+    db_session.add(UserGroup(id=2, name="另一个家庭"))
     db_session.add_all(
         [
             Account(id=1, token="menu_admin", nickname="大厨", role="admin", group_id=1),
             Account(id=2, token="menu_user", nickname="吃货", role="user", group_id=1),
             Account(id=3, token="menu_outsider", nickname="路人", role="user", group_id=None),
             Account(id=4, token="menu_other_admin", nickname="外组管理员", role="admin", group_id=None),
+            Account(id=5, token="menu_other_family", nickname="别家人", role="user", group_id=2),
+            Account(id=6, token="menu_family", nickname="家人", role="user", group_id=1),
         ]
     )
     await db_session.commit()
@@ -80,15 +83,16 @@ async def create_order(
 
 
 @pytest.mark.asyncio
-async def test_dish_create_defaults_group_shared(
+async def test_dish_create_binds_to_group(
     client: AsyncClient, menu_accounts
 ):
-    """默认上传到组内共享菜单库，同组成员可见"""
-    dish = await create_dish(client)
+    """任何人上传的菜品都只归属家庭组：同组可见，外组/无组不可见"""
+    dish = await create_dish(client, token="menu_user", name="吃货的红烧肉")
 
-    assert dish["scope"] == "shared"
-    assert dish["shared_with"] == []
     assert dish["group_id"] == 1
+    assert dish["created_by"] == "2"
+    assert "scope" not in dish
+    assert "shared_with" not in dish
     assert dish["available"] is True
     assert dish["ingredients"] == [
         {"name": "番茄", "amount": "3个"},
@@ -96,67 +100,53 @@ async def test_dish_create_defaults_group_shared(
     ]
     assert dish["tags"] == ["下饭", "快手"]
 
-    response = await client.get("/api/menu/dishes", headers=auth("menu_user"))
-    assert response.status_code == 200
-    assert any(item["id"] == dish["id"] for item in response.json())
+    for token in ("menu_admin", "menu_user", "menu_family"):
+        response = await client.get("/api/menu/dishes", headers=auth(token))
+        assert any(item["id"] == dish["id"] for item in response.json())
+
+    for token in ("menu_other_family", "menu_outsider"):
+        response = await client.get("/api/menu/dishes", headers=auth(token))
+        assert all(item["id"] != dish["id"] for item in response.json())
 
 
 @pytest.mark.asyncio
-async def test_personal_and_targeted_dish_visibility(
+async def test_dish_ignores_legacy_scope_fields(
     client: AsyncClient, menu_accounts
 ):
-    """个人菜品仅自己可见；指定共享只对目标成员可见"""
-    personal = await create_dish(client, name="我的私房菜", scope="personal")
-    targeted = await create_dish(
-        client, name="只给吃货的菜", scope="shared", shared_with=["2"]
+    """旧版前端仍可能传 scope/shared_with，后端一律按家庭组共享处理"""
+    dish = await create_dish(
+        client, name="旧版前端的菜", scope="personal", shared_with=["3"]
     )
 
-    assert personal["group_id"] is None
-    assert personal["shared_with"] == []
-    assert targeted["group_id"] is None
-    assert targeted["shared_with"] == ["2"]
-
-    user2 = await client.get("/api/menu/dishes", headers=auth("menu_user"))
-    names2 = {item["name"] for item in user2.json()}
-    assert "只给吃货的菜" in names2
-    assert "我的私房菜" not in names2
-
-    outsider = await client.get(
-        "/api/menu/dishes", headers=auth("menu_outsider")
-    )
-    names3 = {item["name"] for item in outsider.json()}
-    assert "我的私房菜" not in names3
-    assert "只给吃货的菜" not in names3
+    assert dish["group_id"] == 1
+    assert "scope" not in dish
+    assert "shared_with" not in dish
 
     response = await client.get(
-        f"/api/menu/dishes/{targeted['id']}", headers=auth("menu_outsider")
+        f"/api/menu/dishes/{dish['id']}", headers=auth("menu_family")
+    )
+    assert response.status_code == 200
+
+    response = await client.post(
+        "/api/menu/orders",
+        json={"items": [{"dish_id": dish["id"], "quantity": 1}]},
+        headers=auth("menu_other_family"),
     )
     assert response.status_code == 403
 
 
 @pytest.mark.asyncio
-async def test_dish_modify_permissions_and_field_clearing(
+async def test_any_group_member_can_modify_any_dish(
     client: AsyncClient, menu_accounts
 ):
-    """菜品仅创建者/管理员可改；可以清空介绍、图片、材料和标签"""
-    dish = await create_dish(client)
+    """菜品不绑定用户：同组任何成员都能修改、清空字段和删除别人上传的菜"""
+    dish = await create_dish(client, token="menu_user")
 
-    response = await client.put(
-        f"/api/menu/dishes/{dish['id']}",
-        json={"name": "改个名字"},
-        headers=auth("menu_user"),
-    )
-    assert response.status_code == 403
-
-    response = await client.delete(
-        f"/api/menu/dishes/{dish['id']}", headers=auth("menu_user")
-    )
-    assert response.status_code == 403
-
+    # 非创建者、非管理员，但同组 → 可以修改
     response = await client.put(
         f"/api/menu/dishes/{dish['id']}",
         json={
-            "name": "番茄炒蛋（下架）",
+            "name": "番茄炒蛋（家人改）",
             "category": "meat",
             "description": None,
             "image_url": None,
@@ -164,17 +154,19 @@ async def test_dish_modify_permissions_and_field_clearing(
             "tags": [],
             "available": False,
         },
-        headers=auth("menu_admin"),
+        headers=auth("menu_family"),
     )
     assert response.status_code == 200, response.text
     updated = response.json()
-    assert updated["name"] == "番茄炒蛋（下架）"
+    assert updated["name"] == "番茄炒蛋（家人改）"
     assert updated["category"] == "meat"
     assert updated["description"] is None
     assert updated["image_url"] is None
     assert updated["ingredients"] == []
     assert updated["tags"] == []
     assert updated["available"] is False
+    # 上传者只是记录，不会因为被修改而变化
+    assert updated["created_by"] == "2"
 
     available = await client.get(
         "/api/menu/dishes?available=true", headers=auth("menu_admin")
@@ -186,25 +178,58 @@ async def test_dish_modify_permissions_and_field_clearing(
     )
     assert any(item["id"] == dish["id"] for item in unavailable.json())
 
+    # 外组家庭不能修改或删除
+    response = await client.put(
+        f"/api/menu/dishes/{dish['id']}",
+        json={"name": "别家人改的"},
+        headers=auth("menu_other_family"),
+    )
+    assert response.status_code == 403
+    response = await client.delete(
+        f"/api/menu/dishes/{dish['id']}", headers=auth("menu_other_family")
+    )
+    assert response.status_code == 403
+
+    # 同组另一位成员（仍然不是创建者）可以删除
+    response = await client.delete(
+        f"/api/menu/dishes/{dish['id']}", headers=auth("menu_family")
+    )
+    assert response.status_code == 200
+
 
 @pytest.mark.asyncio
-async def test_admin_scope_edit_preserves_creator_group(
+async def test_dish_group_stays_when_edited_by_other_member(
     client: AsyncClient, menu_accounts
 ):
-    """外组管理员改为组内共享时，应挂到创建者的组而不是管理员自己的组"""
+    """同组成员修改别人的菜时，菜品仍归属原家庭组，上传者记录不变"""
     dish = await create_dish(client, token="menu_user", name="吃货的菜")
     assert dish["group_id"] == 1
 
     response = await client.put(
         f"/api/menu/dishes/{dish['id']}",
-        json={"scope": "shared", "shared_with": []},
-        headers=auth("menu_other_admin"),
+        json={"name": "家人改过的菜"},
+        headers=auth("menu_family"),
     )
     assert response.status_code == 200, response.text
     updated = response.json()
-    assert updated["scope"] == "shared"
     assert updated["group_id"] == 1
-    assert updated["shared_with"] == []
+    assert updated["created_by"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_ungrouped_user_cannot_upload_dish(
+    client: AsyncClient, menu_accounts
+):
+    """菜品必须归属家庭组：未分组用户上传会被拒绝，菜单库也为空"""
+    response = await client.post(
+        "/api/menu/dishes", json={"name": "野生菜"}, headers=auth("menu_outsider")
+    )
+    assert response.status_code == 400
+    assert "家庭组" in response.json()["detail"]
+
+    response = await client.get("/api/menu/dishes", headers=auth("menu_outsider"))
+    assert response.status_code == 200
+    assert response.json() == []
 
 
 # ==================== 点单生成菜单 ====================
@@ -599,7 +624,6 @@ async def test_agent_menu_tool_flow(menu_accounts, menu_tool_context):
             "category": "veg",
             "ingredients": "番茄:3个,鸡蛋:4个",
             "tags": "下饭,快手",
-            "shared_with": "吃货",
         }
     )
     assert "已把「番茄炒蛋」加入菜单库" in result
@@ -609,8 +633,8 @@ async def test_agent_menu_tool_flow(menu_accounts, menu_tool_context):
             select(Dish).where(Dish.name == "番茄炒蛋")
         )
         assert dish is not None
-        assert dish.shared_with == '["2"]'
-        assert dish.group_id is None
+        assert dish.group_id == 1
+        assert dish.created_by == "1"
         dish_id = dish.id
 
     result = await menu_tool.ainvoke({"action": "list_dishes"})
@@ -663,6 +687,55 @@ async def test_agent_menu_tool_flow(menu_accounts, menu_tool_context):
     )
     assert "Agent 菜单（已更新）" in result
     assert "番茄炒蛋" in result
+
+
+@pytest.mark.asyncio
+async def test_agent_dish_management_is_group_wide(
+    menu_accounts, menu_tool_context
+):
+    """Agent 侧同组任何成员都能修改/删除别人上传的菜品，外组不行"""
+    from backend.app.agent.context import current_account_id, current_group_id
+    from backend.app.agent.tools import menu_tool
+
+    result = await menu_tool.ainvoke({"action": "add_dish", "name": "家人A的菜"})
+    assert "已把「家人A的菜」加入菜单库" in result
+
+    async with AsyncSession(test_engine) as session:
+        dish = await session.scalar(select(Dish).where(Dish.name == "家人A的菜"))
+        assert dish is not None
+        assert dish.group_id == 1
+        dish_id = dish.id
+
+    # 外组用户既不能修改也不能删除
+    current_account_id.set("5")
+    current_group_id.set(2)
+    result = await menu_tool.ainvoke(
+        {"action": "update_dish", "dish_id": dish_id, "name": "别家人改的"}
+    )
+    assert "无权修改此菜品" in result
+    result = await menu_tool.ainvoke(
+        {"action": "delete_dish", "dish_id": dish_id}
+    )
+    assert "无权删除此菜品" in result
+
+    # 同组另一位普通成员可以修改并删除
+    current_account_id.set("6")
+    current_group_id.set(1)
+    result = await menu_tool.ainvoke(
+        {"action": "update_dish", "dish_id": dish_id, "name": "家人B改的菜"}
+    )
+    assert "已更新菜品「家人B改的菜」" in result
+
+    async with AsyncSession(test_engine) as session:
+        updated = await session.get(Dish, dish_id)
+        assert updated is not None
+        assert updated.group_id == 1
+        assert updated.created_by == "1"
+
+    result = await menu_tool.ainvoke(
+        {"action": "delete_dish", "dish_id": dish_id}
+    )
+    assert "已从菜单库删除" in result
 
 
 # ==================== 图片上传 ====================

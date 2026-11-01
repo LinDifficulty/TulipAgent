@@ -12,6 +12,7 @@ import {
   type MenuOrderData,
 } from "@/lib/api";
 import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
+import { useBackHandler } from "@/lib/back-navigation";
 import { showToast } from "@/lib/toast";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { DishDialog } from "./dish-dialog";
@@ -97,6 +98,15 @@ export function MenuPage() {
   }, [loadAll]);
 
   useDataChangeListener("menu", refresh);
+
+  // 安卓返回键：商家管理 → 点菜
+  useBackHandler(() => {
+    if (view === "manage") {
+      setView("order");
+      return true;
+    }
+    return false;
+  });
 
   const cartItems = useMemo(() => {
     const result: MenuCartItem[] = [];

@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/contexts/auth-context";
 import { emitDataChange } from "@/lib/data-events";
+import { useBackHandler } from "@/lib/back-navigation";
 import { ChatContainer } from "@/components/chat/chat-container";
 import { ChatHistoryDialog } from "@/components/chat/chat-history-dialog";
 import { WORK_MODULES, type WorkModuleKey } from "@/components/work/work-modules";
@@ -155,6 +156,19 @@ export default function Home() {
     setActiveTab(tab);
     if (tab === "work") setWorkView(null);
   };
+
+  // 安卓返回键：弹窗由 back-navigation 统一关闭，这里逐级退回工作台/聊天
+  useBackHandler(() => {
+    if (workView !== null) {
+      setWorkView(null);
+      return true;
+    }
+    if (activeTab !== "chat") {
+      setActiveTab("chat");
+      return true;
+    }
+    return false;
+  });
 
   // 加载中
   if (isLoading) {

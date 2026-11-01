@@ -8,11 +8,13 @@ import { Calendar, Trash2, Plus, Pencil, X } from "lucide-react";
 import { getEvents, deleteEvent, EventData } from "@/lib/api";
 import { formatDateTime, formatDate } from "@/lib/utils";
 import { emitDataChange, useDataChangeListener } from "@/lib/data-events";
+import { useAuth } from "@/contexts/auth-context";
 import { EventDialog } from "./event-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ShareInfoSection } from "@/components/ui/share-info-section";
 
 export function EventList() {
+  const { account, isAdmin } = useAuth();
   const [events, setEvents] = useState<EventData[]>([]);
   const [loading, setLoading] = useState(true);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -137,24 +139,28 @@ export function EventList() {
                     )}
                   </div>
                   <div className="flex items-center shrink-0 gap-0.5">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 rounded-lg opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-all duration-200 hover:bg-primary/10 hover:text-primary"
-                      onClick={(e) => { e.stopPropagation(); handleEdit(event); }}
-                      aria-label="编辑日程"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 rounded-lg opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-all duration-200 hover:bg-destructive/10 hover:text-destructive"
-                      onClick={(e) => { e.stopPropagation(); event.id && handleDelete(event.id); }}
-                      aria-label="删除日程"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    {(isAdmin || String(event.created_by) === String(account?.id)) && (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 rounded-lg opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-all duration-200 hover:bg-primary/10 hover:text-primary"
+                          onClick={(e) => { e.stopPropagation(); handleEdit(event); }}
+                          aria-label="编辑日程"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 rounded-lg opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-all duration-200 hover:bg-destructive/10 hover:text-destructive"
+                          onClick={(e) => { e.stopPropagation(); event.id && handleDelete(event.id); }}
+                          aria-label="删除日程"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
               ))}

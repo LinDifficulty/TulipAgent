@@ -103,7 +103,10 @@ npm run android:build    # 命令行构建 debug APK
 - 服务器不可达时展示 `android-web/index.html`（由 `server.errorPath` 指定）。
 - Web 端登录态存在 WebView 的 localStorage（按 origin 隔离）；服务地址变更 = 登录态失效，
   重新输入令牌即可。
-- 硬件返回键默认按 WebView 历史返回，历史为空时退出 App。
+- 硬件返回键（含全面屏手势返回）：优先关闭当前弹窗/浮层；没有弹窗时逐级返回
+  （商家管理 → 点菜、功能模块 → 工作台 → 聊天）；再按 WebView 历史后退；
+  根页面再按会退到后台而不销毁 App，重新打开可继续之前的页面。
+  该逻辑在原生壳里（`MainActivity.java`），修改后需要重新打包 APK。
 - 菜品图片上传：前端会先把手机照片压缩到 1MB 以内再上传（`frontend/src/lib/image-utils.ts`），
   避免被 Nginx 默认的 `client_max_body_size 1m` 以 413 拒绝；后端按文件头识别图片格式，
   不依赖安卓返回的 MIME。还需要让 `/files/` 能访问到后端：Nginx 直接转发，或使用新版前端

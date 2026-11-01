@@ -6,7 +6,13 @@
 统一权限策略（与 sharing_utils 对齐）：
 - 修改/删除: 创建者或管理员 (_can_modify)
 - 完成/标记/刷新: 创建者、管理员或共享成员 (_can_act)
+- 家庭小馆菜品是例外: 只按家庭组共享，同组任何人都能修改 (_can_manage_dish)
+
+所有工具都经过 _guard_tool：参数/日期格式错误会返回中文提示，
+不会因为一次坏参数让整轮对话失败。
 """
+import calendar
+import functools
 import json
 from datetime import datetime, date, timedelta, timezone
 from typing import Literal, Optional
@@ -14,6 +20,7 @@ from typing import Literal, Optional
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 from sqlalchemy import select, or_, case, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import async_session_factory
@@ -37,7 +44,9 @@ from ..services.menu_service import (
 )
 from ..sharing_utils import (
     build_access_filter,
+    build_group_only_filter,
     can_access_item,
+    can_modify_group_item,
     can_modify_item,
     shared_with_from_json,
     shared_with_to_json,
@@ -78,6 +87,136 @@ def _can_modify(item, account_id: str) -> bool:
     return can_modify_item(item, account_id, bool(current_is_admin.get()))
 
 
+def _can_manage_dish(dish: Dish) -> bool:
+    """菜品只按家庭组共享：同组任何成员都能修改/删除，管理员可跨组处理"""
+    return can_modify_group_item(
+        dish, _group_id(), bool(current_is_admin.get())
+    )
+
+
+ALLOWED_SCOPES = ("personal", "shared")
+PRIORITIES = ("low", "medium", "high")
+MEMORY_CATEGORIES = ("user_fact", "important_date", "decision", "habit")
+
+
+def _guard_tool(func):
+    """把参数/数据库异常转成中文提示，避免一次坏参数让整个聊天请求失败。"""
+
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except ValueError as exc:
+            return f"❌ {exc}"
+        except IntegrityError:
+            return "❌ 操作与现有数据冲突（可能已存在同日期/同单号的记录），请先检查后重试"
+
+    return wrapper
+
+
+def _check_scope(scope: Optional[str]) -> Optional[str]:
+    if scope is not None and scope not in ALLOWED_SCOPES:
+        raise ValueError("可见范围必须为 personal 或 shared")
+    return scope
+
+
+def _check_choice(value: Optional[str], allowed: tuple[str, ...], label: str) -> Optional[str]:
+    if value is not None and value not in allowed:
+        raise ValueError(f"{label}必须为 {' / '.join(allowed)}")
+    return value
+
+
+def _parse_date(value: str, label: str = "日期") -> date:
+    """解析日期，兼容 YYYY-MM-DD / YYYY/MM/DD。"""
+    text = (value or "").strip()
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"{label}格式应为 YYYY-MM-DD，收到：{value}")
+
+
+def _parse_datetime(value: str, label: str = "时间") -> datetime:
+    """解析时间，兼容空格/T 分隔以及可选的秒。"""
+    text = (value or "").strip()
+    for fmt in (
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+    ):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"{label}格式应为 YYYY-MM-DD HH:MM，收到：{value}")
+
+
+def _normalize_limit(limit: Optional[int], default: int, maximum: int = 200) -> int:
+    if limit is None:
+        return default
+    return max(1, min(int(limit), maximum))
+
+
+def _check_readings(electricity: Optional[float], cold: Optional[float], hot: Optional[float]) -> None:
+    for label, value in (("电表", electricity), ("凉水表", cold), ("热水表", hot)):
+        if value is not None and value < 0:
+            raise ValueError(f"{label}读数不能为负数")
+
+
+async def _apply_sharing_update(
+    session: AsyncSession,
+    item,
+    scope: Optional[str],
+    shared_with: Optional[str],
+    group_id: Optional[int],
+    account_id: str,
+) -> None:
+    """统一处理可见范围修改，保证 scope / shared_with / group_id 始终互斥。
+
+    - personal：清空 shared_with 和 group_id
+    - shared + 指定成员：只设置 shared_with
+    - shared 且未指定成员：挂到创建者当前所在家庭组
+    """
+    _check_scope(scope)
+    if scope is None and shared_with is None:
+        return
+
+    if scope is not None:
+        effective_scope = scope
+    elif shared_with:
+        # 只传了共享成员，视为要共享给这些人
+        effective_scope = "shared"
+    else:
+        effective_scope = item.scope or "shared"
+
+    if effective_scope == "personal":
+        item.scope = "personal"
+        item.shared_with = None
+        item.group_id = None
+        return
+
+    if shared_with is None:
+        effective_shared = item.shared_with
+    else:
+        effective_shared = await _resolve_shared_with(
+            session, shared_with, "shared", group_id
+        )
+
+    item.scope = "shared"
+    if effective_shared:
+        item.shared_with = effective_shared
+        item.group_id = None
+    else:
+        item.shared_with = None
+        item.group_id = await creator_group_id(
+            session, item.created_by, account_id, group_id
+        )
+
+
 async def _resolve_shared_with(
     session: AsyncSession,
     shared_with: Optional[str],
@@ -103,14 +242,24 @@ async def _resolve_shared_with(
         else:
             nicknames.append(part)
 
-    if nicknames and group_id is not None:
+    if nicknames:
+        if group_id is None:
+            raise ValueError(
+                "当前账号没有家庭组，无法按昵称指定共享成员，请改用账号ID"
+            )
         result = await session.execute(
             select(Account).where(
                 Account.group_id == group_id,
                 Account.nickname.in_(nicknames),
             )
         )
-        ids.extend(str(a.id) for a in result.scalars().all())
+        found = {account.nickname: str(account.id) for account in result.scalars().all()}
+        missing = [nickname for nickname in nicknames if nickname not in found]
+        if missing:
+            raise ValueError(
+                f"未找到共享成员：{'、'.join(missing)}（请确认昵称，或改用账号ID）"
+            )
+        ids.extend(found[nickname] for nickname in nicknames)
 
     # 去重，保持顺序
     unique: list[str] = []
@@ -130,6 +279,7 @@ class ScheduleToolInput(BaseModel):
     start_time: Optional[str] = Field(None, description="开始时间，格式：YYYY-MM-DD HH:MM（create 时必填）")
     end_time: Optional[str] = Field(None, description="结束时间，格式：YYYY-MM-DD HH:MM（可选，update 时传空字符串可清除）")
     description: Optional[str] = Field(None, description="事件描述（可选）")
+    all_day: Optional[bool] = Field(None, description="是否全天事件（可选，默认False）")
     remind_before: Optional[int] = Field(None, description="提前提醒分钟数，默认30")
     repeat_rule: Optional[str] = Field(None, description="重复规则（none/daily/weekly/monthly/yearly）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
@@ -139,6 +289,7 @@ class ScheduleToolInput(BaseModel):
 
 
 @tool("schedule_tool", args_schema=ScheduleToolInput)
+@_guard_tool
 async def schedule_tool(
     action: str,
     event_id: Optional[int] = None,
@@ -146,6 +297,7 @@ async def schedule_tool(
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     description: Optional[str] = None,
+    all_day: Optional[bool] = None,
     remind_before: Optional[int] = None,
     repeat_rule: Optional[str] = None,
     scope: Optional[str] = None,
@@ -156,17 +308,28 @@ async def schedule_tool(
     """日程事件管理。action 可选值：create（创建）/ list（查询）/ update（编辑）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_choice(
+        repeat_rule, ("none", "daily", "weekly", "monthly", "yearly"), "重复规则"
+    )
 
     if action == "create":
         if not title or not start_time:
             return "❌ 创建日程需要 title 和 start_time 参数"
+        _check_scope(scope)
+        if remind_before is not None and remind_before < 0:
+            raise ValueError("提前提醒分钟数不能为负数")
+        parsed_start = _parse_datetime(start_time, "开始时间")
+        parsed_end = _parse_datetime(end_time, "结束时间") if end_time else None
+        if parsed_end and parsed_end < parsed_start:
+            raise ValueError("结束时间不能早于开始时间")
         async with async_session_factory() as session:
             shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
             event = Event(
                 title=title,
                 description=description,
-                start_time=datetime.strptime(start_time, "%Y-%m-%d %H:%M"),
-                end_time=datetime.strptime(end_time, "%Y-%m-%d %H:%M") if end_time else None,
+                start_time=parsed_start,
+                end_time=parsed_end,
+                all_day=all_day if all_day is not None else False,
                 remind_before=remind_before if remind_before is not None else 30,
                 repeat_rule=repeat_rule if repeat_rule is not None else "none",
                 scope=scope if scope is not None else "shared",
@@ -185,16 +348,21 @@ async def schedule_tool(
             query = query.where(build_access_filter(Event, account_id, group_id))
 
             if start_date:
-                start = datetime.strptime(start_date, "%Y-%m-%d")
+                start = _parse_datetime(f"{start_date.strip()} 00:00", "查询开始日期")
             else:
-                start = _now_shanghai().replace(hour=0, minute=0, second=0)
+                start = _now_shanghai().replace(
+                    hour=0, minute=0, second=0, microsecond=0, tzinfo=None
+                )
 
             if end_date:
                 # 将结束日期设为当天 23:59:59，确保包含该日全天的事件
-                end = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+                end = _parse_datetime(f"{end_date.strip()} 23:59:59", "查询结束日期")
             else:
                 # 默认查询 7 天内，包含第 7 天全天
                 end = (start + timedelta(days=7)).replace(hour=23, minute=59, second=59)
+
+            if start > end:
+                raise ValueError("查询开始日期不能晚于结束日期")
 
             # 匹配：事件开始时间在范围内 或 跨天事件（end_time 在范围内）
             query = query.where(or_(
@@ -211,13 +379,15 @@ async def schedule_tool(
 
             lines = ["📅 日程列表："]
             for e in events:
-                time_str = e.start_time.strftime("%m-%d %H:%M")
+                time_str = "全天" if e.all_day else e.start_time.strftime("%m-%d %H:%M")
                 lines.append(f"  • {time_str} - {e.title}")
             return "\n".join(lines)
 
     if action == "update":
         if event_id is None:
             return "❌ update 操作需要 event_id 参数"
+        if remind_before is not None and remind_before < 0:
+            raise ValueError("提前提醒分钟数不能为负数")
         async with async_session_factory() as session:
             event = await session.get(Event, event_id)
             if not event:
@@ -229,23 +399,24 @@ async def schedule_tool(
             if title is not None:
                 event.title = title
             if start_time is not None:
-                event.start_time = datetime.strptime(start_time, "%Y-%m-%d %H:%M")
+                event.start_time = _parse_datetime(start_time, "开始时间")
             if end_time and end_time.strip():
-                event.end_time = datetime.strptime(end_time.strip(), "%Y-%m-%d %H:%M")
+                event.end_time = _parse_datetime(end_time.strip(), "结束时间")
             elif end_time is not None:
                 event.end_time = None  # 明确清除 end_time
+            if event.end_time and event.end_time < event.start_time:
+                raise ValueError("结束时间不能早于开始时间")
             if description is not None:
                 event.description = description
+            if all_day is not None:
+                event.all_day = all_day
             if remind_before is not None:
                 event.remind_before = remind_before
             if repeat_rule is not None:
                 event.repeat_rule = repeat_rule
-            if scope is not None:
-                event.scope = scope
-            if shared_with is not None:
-                event.shared_with = await _resolve_shared_with(session, shared_with, event.scope, group_id)
-            if scope is not None or shared_with is not None:
-                event.group_id = group_id if (event.scope == "shared" and not event.shared_with) else None
+            await _apply_sharing_update(
+                session, event, scope, shared_with, group_id, account_id
+            )
 
             event.updated_at = datetime.now(timezone.utc)
             await session.commit()
@@ -285,6 +456,7 @@ class TodoToolInput(BaseModel):
 
 
 @tool("todo_tool", args_schema=TodoToolInput)
+@_guard_tool
 async def todo_tool(
     action: str,
     todo_id: Optional[int] = None,
@@ -299,6 +471,8 @@ async def todo_tool(
     """待办事项管理。action 可选值：add（添加）/ list（查询）/ update（编辑）/ complete（完成）/ restore（恢复未完成）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_choice(priority, PRIORITIES, "优先级")
+    _check_scope(scope)
 
     if action == "add":
         if not title:
@@ -308,7 +482,7 @@ async def todo_tool(
             todo = Todo(
                 title=title,
                 description=description,
-                due_date=datetime.strptime(due_date, "%Y-%m-%d").date() if due_date else None,
+                due_date=_parse_date(due_date, "截止日期") if due_date else None,
                 priority=priority if priority is not None else "medium",
                 scope=scope if scope is not None else "shared",
                 shared_with=shared_with_json,
@@ -370,15 +544,16 @@ async def todo_tool(
             if description is not None:
                 todo.description = description
             if due_date is not None:
-                todo.due_date = datetime.strptime(due_date, "%Y-%m-%d").date() if due_date else None
+                todo.due_date = (
+                    _parse_date(due_date, "截止日期")
+                    if due_date.strip()
+                    else None
+                )
             if priority is not None:
                 todo.priority = priority
-            if scope is not None:
-                todo.scope = scope
-            if shared_with is not None:
-                todo.shared_with = await _resolve_shared_with(session, shared_with, todo.scope, group_id)
-            if scope is not None or shared_with is not None:
-                todo.group_id = group_id if (todo.scope == "shared" and not todo.shared_with) else None
+            await _apply_sharing_update(
+                session, todo, scope, shared_with, group_id, account_id
+            )
 
             await session.commit()
             return f"✅ 已更新待办「{todo.title}」"
@@ -448,6 +623,7 @@ class PackageToolInput(BaseModel):
 
 
 @tool("package_tool", args_schema=PackageToolInput)
+@_guard_tool
 async def package_tool(
     action: str,
     package_id: Optional[int] = None,
@@ -461,6 +637,7 @@ async def package_tool(
     """快递包裹管理。action 可选值：add（添加并自动识别快递公司、查询状态）/ list（查询）/ refresh（手动刷新状态）/ update（修改记录）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_scope(scope)
 
     if action == "add":
         if not tracking_number or not item_name:
@@ -568,6 +745,10 @@ async def package_tool(
 
             old_name = package.item_name
             old_number = package.tracking_number
+            old_phone = package.phone
+
+            if phone is not None:
+                package.phone = phone or None
 
             if tracking_number and tracking_number != package.tracking_number:
                 # 检查新单号是否已存在
@@ -591,12 +772,9 @@ async def package_tool(
 
             if item_name is not None:
                 package.item_name = item_name
-            if scope is not None:
-                package.scope = scope
-            if shared_with is not None:
-                package.shared_with = await _resolve_shared_with(session, shared_with, package.scope, group_id)
-            if scope is not None or shared_with is not None:
-                package.group_id = group_id if (package.scope == "shared" and not package.shared_with) else None
+            await _apply_sharing_update(
+                session, package, scope, shared_with, group_id, account_id
+            )
 
             package.updated_at = datetime.now(timezone.utc)
             await session.commit()
@@ -606,8 +784,12 @@ async def package_tool(
                 changes.append(f"名称: {old_name} → {package.item_name}")
             if old_number != package.tracking_number:
                 changes.append(f"单号: {old_number} → {package.tracking_number}")
+            if old_phone != package.phone:
+                changes.append(f"手机号: {old_phone or '无'} → {package.phone or '无'}")
 
-            return f"✅ 已修改快递「{package.item_name}」\n  " + "\n  ".join(changes) if changes else f"✅ 快递「{package.item_name}」无变更"
+            if not changes:
+                return f"✅ 快递「{package.item_name}」无变更"
+            return f"✅ 已修改快递「{package.item_name}」\n  " + "\n  ".join(changes)
 
     if action == "delete":
         if package_id is None:
@@ -636,14 +818,55 @@ class AnniversaryToolInput(BaseModel):
     action: Literal["add", "list", "update", "delete"] = Field(description="操作类型")
     anniversary_id: Optional[int] = Field(None, description="纪念日ID（update/delete 时必填）")
     title: Optional[str] = Field(None, description="纪念日名称（add 时必填）")
-    date: Optional[str] = Field(None, description="日期，格式：YYYY-MM-DD（add 时必填）")
+    date: Optional[str] = Field(None, description="日期，格式：YYYY-MM-DD（add 时必填；农历纪念日填对应的公历日期）")
     description: Optional[str] = Field(None, description="描述（可选）")
-    repeat_rule: Optional[str] = Field(None, description="重复规则（yearly/none，默认yearly）")
+    repeat_rule: Optional[str] = Field(None, description="重复规则（yearly 每年 / monthly 每月 / none 不重复，默认yearly）")
+    calendar_type: Optional[str] = Field(None, description="日历类型（solar 公历 / lunar 农历，默认solar）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
     shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
 
 
+def _anniversary_countdown(item: Anniversary, today: date) -> str:
+    """纪念日倒计时文案。农历需要历法换算，引导到纪念日页面查看。"""
+    if item.calendar_type == "lunar":
+        return "农历日期，倒数请到纪念日页面查看"
+
+    d = item.date
+    if item.repeat_rule == "none":
+        days = (d - today).days
+        if days == 0:
+            return "就是今天"
+        return f"还有{days}天" if days > 0 else f"已过{-days}天"
+
+    if item.repeat_rule == "monthly":
+        def month_day(year: int, month: int) -> date:
+            last_day = calendar.monthrange(year, month)[1]
+            return date(year, month, min(d.day, last_day))
+
+        next_date = month_day(today.year, today.month)
+        if next_date <= today:
+            if today.month == 12:
+                next_date = month_day(today.year + 1, 1)
+            else:
+                next_date = month_day(today.year, today.month + 1)
+    else:
+        # 每年：处理闰年 2 月 29 日在平年落到 2 月 28 日
+        try:
+            next_date = d.replace(year=today.year)
+        except ValueError:
+            next_date = d.replace(year=today.year, day=28)
+        if next_date < today:
+            try:
+                next_date = d.replace(year=today.year + 1)
+            except ValueError:
+                next_date = d.replace(year=today.year + 1, day=28)
+
+    days = (next_date - today).days
+    return "就是今天" if days == 0 else f"还有{days}天"
+
+
 @tool("anniversary_tool", args_schema=AnniversaryToolInput)
+@_guard_tool
 async def anniversary_tool(
     action: str,
     anniversary_id: Optional[int] = None,
@@ -651,12 +874,16 @@ async def anniversary_tool(
     date: Optional[str] = None,
     description: Optional[str] = None,
     repeat_rule: Optional[str] = None,
+    calendar_type: Optional[str] = None,
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
     """纪念日管理。action 可选值：add（添加）/ list（查询，含距离今天的天数）/ update（编辑）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_choice(repeat_rule, ("yearly", "monthly", "none"), "重复规则")
+    _check_choice(calendar_type, ("solar", "lunar"), "日历类型")
+    _check_scope(scope)
 
     if action == "add":
         if not title or not date:
@@ -666,8 +893,9 @@ async def anniversary_tool(
             anniversary = Anniversary(
                 title=title,
                 description=description,
-                date=datetime.strptime(date, "%Y-%m-%d").date(),
+                date=_parse_date(date, "纪念日日期"),
                 repeat_rule=repeat_rule if repeat_rule is not None else "yearly",
+                calendar_type=calendar_type if calendar_type is not None else "solar",
                 scope=scope if scope is not None else "shared",
                 shared_with=shared_with_json,
                 created_by=account_id,
@@ -694,23 +922,14 @@ async def anniversary_tool(
             today = _today_shanghai()
             lines = ["🎂 纪念日列表："]
             for a in anniversaries:
-                d = a.date
-                # 处理闰年2月29日：非闰年时使用2月28日
-                try:
-                    this_year = d.replace(year=today.year)
-                except ValueError:
-                    # 闰年日期（2月29日）在非闰年
-                    this_year = d.replace(year=today.year, day=28)
-                if this_year < today:
-                    try:
-                        next_date = d.replace(year=today.year + 1)
-                    except ValueError:
-                        next_date = d.replace(year=today.year + 1, day=28)
-                else:
-                    next_date = this_year
-                days_until = (next_date - today).days
-                repeat = "每年" if a.repeat_rule == "yearly" else ""
-                lines.append(f"  🎉 [{a.id}] {a.title} - {d} ({repeat}) 还有{days_until}天")
+                repeat = {"yearly": "每年", "monthly": "每月"}.get(a.repeat_rule, "")
+                calendar_label = "农历" if a.calendar_type == "lunar" else ""
+                meta = " ".join(part for part in (calendar_label, repeat) if part)
+                meta_str = f" ({meta})" if meta else ""
+                lines.append(
+                    f"  🎉 [{a.id}] {a.title} - {a.date}{meta_str} "
+                    f"{_anniversary_countdown(a, today)}"
+                )
             return "\n".join(lines)
 
     if action == "update":
@@ -727,17 +946,16 @@ async def anniversary_tool(
             if title is not None:
                 anniversary.title = title
             if date is not None:
-                anniversary.date = datetime.strptime(date, "%Y-%m-%d").date()
+                anniversary.date = _parse_date(date, "纪念日日期")
             if description is not None:
                 anniversary.description = description
             if repeat_rule is not None:
                 anniversary.repeat_rule = repeat_rule
-            if scope is not None:
-                anniversary.scope = scope
-            if shared_with is not None:
-                anniversary.shared_with = await _resolve_shared_with(session, shared_with, anniversary.scope, group_id)
-            if scope is not None or shared_with is not None:
-                anniversary.group_id = group_id if (anniversary.scope == "shared" and not anniversary.shared_with) else None
+            if calendar_type is not None:
+                anniversary.calendar_type = calendar_type
+            await _apply_sharing_update(
+                session, anniversary, scope, shared_with, group_id, account_id
+            )
 
             anniversary.updated_at = datetime.now(timezone.utc)
             await session.commit()
@@ -775,6 +993,7 @@ class WorkLogToolInput(BaseModel):
 
 
 @tool("work_log_tool", args_schema=WorkLogToolInput)
+@_guard_tool
 async def work_log_tool(
     action: str,
     content: Optional[str] = None,
@@ -786,11 +1005,12 @@ async def work_log_tool(
 ) -> str:
     """工作日志管理（个人专属）。action 可选值：add（记录，同一天自动合并）/ list（查询）/ summarize（周/月工作总结）。"""
     account_id = _account_id()
+    _check_choice(period, ("week", "month"), "总结周期")
 
     if action == "add":
         if not content:
             return "❌ add 操作需要 content 参数"
-        target_date = datetime.strptime(log_date, "%Y-%m-%d").date() if log_date else _today_shanghai()
+        target_date = _parse_date(log_date, "日志日期") if log_date else _today_shanghai()
         now = datetime.now(timezone.utc)
 
         async with async_session_factory() as session:
@@ -841,17 +1061,22 @@ async def work_log_tool(
 
             # 日期过滤
             if start_date:
-                start = datetime.strptime(start_date, "%Y-%m-%d").date()
+                start = _parse_date(start_date, "开始日期")
             else:
                 start = _today_shanghai() - timedelta(days=7)
 
             if end_date:
-                end = datetime.strptime(end_date, "%Y-%m-%d").date()
+                end = _parse_date(end_date, "结束日期")
             else:
                 end = _today_shanghai()
 
+            if start > end:
+                raise ValueError("开始日期不能晚于结束日期")
+
             query = query.where(WorkLog.log_date >= start, WorkLog.log_date <= end)
-            query = query.order_by(WorkLog.log_date.desc()).limit(limit if limit is not None else 20)
+            query = query.order_by(WorkLog.log_date.desc()).limit(
+                _normalize_limit(limit, 20)
+            )
 
             result = await session.execute(query)
             logs = result.scalars().all()
@@ -950,6 +1175,7 @@ class TaskToolInput(BaseModel):
 
 
 @tool("task_tool", args_schema=TaskToolInput)
+@_guard_tool
 async def task_tool(
     action: str,
     task_id: Optional[int] = None,
@@ -965,16 +1191,24 @@ async def task_tool(
     """工作任务管理，跟踪工作项的起止时间和进度。action 可选值：create（创建）/ list（查询）/ update（编辑）/ delete（删除）/ archive（归档）/ restore（恢复）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_choice(priority, PRIORITIES, "优先级")
+    _check_scope(scope)
+    if progress is not None and (progress < 0 or progress > 100):
+        raise ValueError("进度必须在 0-100 之间")
 
     if action == "create":
         if not content:
             return "❌ 创建任务需要 content 参数"
+        parsed_start = _parse_date(start_date, "开始日期") if start_date else _today_shanghai()
+        parsed_end = _parse_date(end_date, "结束日期") if end_date else None
+        if parsed_end and parsed_end < parsed_start:
+            raise ValueError("结束日期不能早于开始日期")
         async with async_session_factory() as session:
             shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
             task = Task(
                 content=content,
-                start_date=datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else _today_shanghai(),
-                end_date=datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else None,
+                start_date=parsed_start,
+                end_date=parsed_end,
                 priority=priority if priority is not None else "medium",
                 progress=progress if progress is not None else 0,
                 scope=scope if scope is not None else "shared",
@@ -1034,21 +1268,20 @@ async def task_tool(
             if content is not None:
                 task.content = content
             if start_date is not None:
-                task.start_date = datetime.strptime(start_date, "%Y-%m-%d").date()
+                task.start_date = _parse_date(start_date, "开始日期")
             if end_date and end_date.strip():
-                task.end_date = datetime.strptime(end_date.strip(), "%Y-%m-%d").date()
+                task.end_date = _parse_date(end_date.strip(), "结束日期")
             elif end_date is not None:
                 task.end_date = None
+            if task.end_date and task.end_date < task.start_date:
+                raise ValueError("结束日期不能早于开始日期")
             if priority is not None:
                 task.priority = priority
             if progress is not None:
-                task.progress = max(0, min(100, progress))
-            if scope is not None:
-                task.scope = scope
-            if shared_with is not None:
-                task.shared_with = await _resolve_shared_with(session, shared_with, task.scope, group_id)
-            if scope is not None or shared_with is not None:
-                task.group_id = group_id if (task.scope == "shared" and not task.shared_with) else None
+                task.progress = progress
+            await _apply_sharing_update(
+                session, task, scope, shared_with, group_id, account_id
+            )
 
             task.updated_at = datetime.now(timezone.utc)
             await session.commit()
@@ -1125,6 +1358,7 @@ class RentalToolInput(BaseModel):
 
 
 @tool("rental_tool", args_schema=RentalToolInput)
+@_guard_tool
 async def rental_tool(
     action: str,
     reading_id: Optional[int] = None,
@@ -1143,12 +1377,14 @@ async def rental_tool(
     """租房水电管理（抄表记录与月度费用汇总）。action 可选值：add_reading（添加抄表）/ list_readings（查询抄表）/ summary（月度汇总）/ update_reading（修改）/ delete_reading（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_scope(scope)
+    _check_readings(electricity_reading, cold_water_reading, hot_water_reading)
 
     if action == "add_reading":
         if not reading_date or electricity_reading is None or cold_water_reading is None or hot_water_reading is None:
             return "❌ add_reading 操作需要 reading_date、electricity_reading、cold_water_reading、hot_water_reading 参数"
         async with async_session_factory() as session:
-            target_date = datetime.strptime(reading_date, "%Y-%m-%d").date()
+            target_date = _parse_date(reading_date, "抄表日期")
 
             # 检查同一天是否已有记录
             existing = await session.execute(
@@ -1189,17 +1425,22 @@ async def rental_tool(
             )
 
             if start_date:
-                start = datetime.strptime(start_date, "%Y-%m-%d").date()
+                start = _parse_date(start_date, "开始日期")
             else:
                 start = _today_shanghai() - timedelta(days=30)
 
             if end_date:
-                end = datetime.strptime(end_date, "%Y-%m-%d").date()
+                end = _parse_date(end_date, "结束日期")
             else:
                 end = _today_shanghai()
 
+            if start > end:
+                raise ValueError("开始日期不能晚于结束日期")
+
             query = query.where(MeterReading.reading_date >= start, MeterReading.reading_date <= end)
-            query = query.order_by(MeterReading.reading_date.desc()).limit(limit if limit is not None else 30)
+            query = query.order_by(MeterReading.reading_date.desc()).limit(
+                _normalize_limit(limit, 30, 500)
+            )
 
             result = await session.execute(query)
             readings = result.scalars().all()
@@ -1219,6 +1460,8 @@ async def rental_tool(
     if action == "summary":
         from ..config import get_settings
 
+        if year is not None and (year < 2000 or year > 2100):
+            raise ValueError("年份必须在 2000-2100 之间")
         async with async_session_factory() as session:
             settings = get_settings()
             target_year = year or _today_shanghai().year
@@ -1312,7 +1555,17 @@ async def rental_tool(
                 return "❌ 无权修改此抄表记录"
 
             if reading_date is not None:
-                reading.reading_date = datetime.strptime(reading_date, "%Y-%m-%d").date()
+                new_date = _parse_date(reading_date, "抄表日期")
+                existing = await session.execute(
+                    select(MeterReading).where(
+                        MeterReading.created_by == reading.created_by,
+                        MeterReading.reading_date == new_date,
+                        MeterReading.id != reading_id,
+                    )
+                )
+                if existing.scalar_one_or_none():
+                    return f"❌ 日期 {reading_date} 已有抄表记录，请先删除或修改那一条"
+                reading.reading_date = new_date
             if electricity_reading is not None:
                 reading.electricity_reading = electricity_reading
             if cold_water_reading is not None:
@@ -1321,12 +1574,9 @@ async def rental_tool(
                 reading.hot_water_reading = hot_water_reading
             if notes is not None:
                 reading.notes = notes
-            if scope is not None:
-                reading.scope = scope
-            if shared_with is not None:
-                reading.shared_with = await _resolve_shared_with(session, shared_with, reading.scope, group_id)
-            if scope is not None or shared_with is not None:
-                reading.group_id = group_id if (reading.scope == "shared" and not reading.shared_with) else None
+            await _apply_sharing_update(
+                session, reading, scope, shared_with, group_id, account_id
+            )
 
             reading.updated_at = datetime.now(timezone.utc)
             await session.commit()
@@ -1366,6 +1616,7 @@ class ShoppingToolInput(BaseModel):
 
 
 @tool("shopping_tool", args_schema=ShoppingToolInput)
+@_guard_tool
 async def shopping_tool(
     action: str,
     item_id: Optional[int] = None,
@@ -1379,6 +1630,8 @@ async def shopping_tool(
     """购物清单管理。action 可选值：add（添加，如用户说"要买XX"时）/ list（查询）/ update（编辑）/ toggle（切换购买状态，如"买了XX"时）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_choice(category, ("online", "offline"), "分类")
+    _check_scope(scope)
 
     if action == "add":
         if not name:
@@ -1444,12 +1697,9 @@ async def shopping_tool(
                 item.notes = notes
             if category is not None:
                 item.category = category
-            if scope is not None:
-                item.scope = scope
-            if shared_with is not None:
-                item.shared_with = await _resolve_shared_with(session, shared_with, item.scope, group_id)
-            if scope is not None or shared_with is not None:
-                item.group_id = group_id if (item.scope == "shared" and not item.shared_with) else None
+            await _apply_sharing_update(
+                session, item, scope, shared_with, group_id, account_id
+            )
 
             item.updated_at = datetime.now(timezone.utc)
             await session.commit()
@@ -1533,8 +1783,8 @@ class MenuToolInput(BaseModel):
     title: Optional[str] = Field(None, description="菜单标题（create_order/update_order 用，默认“M月D日 点菜”）")
     notes: Optional[str] = Field(None, description="菜单整体备注、口味要求（可选）")
     items: Optional[list[OrderItemArg]] = Field(None, description="要点的菜列表（create_order/add_order_items 时必填）。每项可用 dish_id 或 dish_name，quantity 默认1，notes 可选")
-    scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
-    shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
+    scope: Optional[str] = Field(None, description="菜单可见范围（personal: 仅自己可见, shared: 共享，默认shared）；菜品始终在家庭组内共享，不受此参数影响")
+    shared_with: Optional[str] = Field(None, description="菜单的指定共享成员，账号ID或昵称，逗号分隔（可选，仅菜单 scope=shared 时生效）")
 
 
 def _to_shanghai(value: Optional[datetime]) -> Optional[datetime]:
@@ -1585,6 +1835,7 @@ def _ingredients_brief(raw: Optional[str], limit: int = 4) -> str:
 
 
 @tool("menu_tool", args_schema=MenuToolInput)
+@_guard_tool
 async def menu_tool(
     action: str,
     dish_id: Optional[int] = None,
@@ -1605,9 +1856,9 @@ async def menu_tool(
     shared_with: Optional[str] = None,
 ) -> str:
     """家庭小馆：管理菜单库和点单生成菜单。action 可选值：
-    add_dish（上传菜品到菜单库，需 name，可带 category/description/ingredients/tags）
-    list_dishes（查看菜单库里有什么菜）
-    update_dish / delete_dish（修改/删除菜单库里的菜，需 dish_id）
+    add_dish（上传菜品到家庭菜单库，需 name，可带 category/description/ingredients/tags；同组任何人都能管理菜品）
+    list_dishes（查看家庭菜单库里有什么菜）
+    update_dish / delete_dish（修改/删除菜单库里的菜，需 dish_id；同组任何人都可以操作）
     create_order（点菜并生成菜单，需 items；如用户说“点个番茄炒蛋和米饭”）
     list_orders（查看最近生成的菜单）
     get_order（查看某个菜单的详情，需 order_id）
@@ -1619,10 +1870,17 @@ async def menu_tool(
     """
     account_id = _account_id()
     group_id = _group_id()
+    _check_scope(scope)
+    if action in ("add_dish", "update_dish") and (
+        scope == "personal" or shared_with
+    ):
+        return "❌ 菜品只按家庭组共享，不支持个人或指定共享"
 
     if action == "add_dish":
         if not name or not name.strip():
             return "❌ add_dish 操作需要 name 参数"
+        if group_id is None:
+            return "❌ 请先加入家庭组，菜品会共享给全家人"
         dish_name = name.strip()
         if len(dish_name) > 100:
             return "❌ 菜名不能超过 100 个字符"
@@ -1635,14 +1893,10 @@ async def menu_tool(
             dish_image = validate_image_url(image_url)
             parsed_ingredients = parse_ingredients_input(ingredients)
             parsed_tags = parse_tags_input(tags)
-            if scope is not None and scope not in ("personal", "shared"):
-                raise ValueError("可见范围必须为 personal 或 shared")
-            effective_scope = scope or "shared"
         except ValueError as exc:
             return f"❌ {exc}"
 
         async with async_session_factory() as session:
-            shared_with_json = await _resolve_shared_with(session, shared_with, effective_scope, group_id)
             dish = Dish(
                 name=dish_name,
                 category=dish_category,
@@ -1651,10 +1905,8 @@ async def menu_tool(
                 ingredients=ingredients_to_json(parsed_ingredients),
                 tags=tags_to_json(parsed_tags),
                 available=available if available is not None else True,
-                scope=effective_scope,
-                shared_with=shared_with_json,
                 created_by=account_id,
-                group_id=group_id if (effective_scope == "shared" and not shared_with_json) else None,
+                group_id=group_id,
             )
             session.add(dish)
             await session.commit()
@@ -1667,12 +1919,12 @@ async def menu_tool(
                 validate_category(category)
             except ValueError as exc:
                 return f"❌ {exc}"
-        if scope is not None and scope not in ("personal", "shared"):
-            return "❌ 可见范围必须为 personal 或 shared"
+        if group_id is None:
+            return "📖 你还没有加入家庭组，菜单库需要家庭组才能使用"
 
         async with async_session_factory() as session:
             query = select(Dish).where(
-                build_access_filter(Dish, account_id, group_id)
+                build_group_only_filter(Dish, group_id)
             )
             if category:
                 query = query.where(Dish.category == category)
@@ -1719,8 +1971,6 @@ async def menu_tool(
             new_image = validate_image_url(image_url) if image_url is not None else None
             new_ingredients = parse_ingredients_input(ingredients) if ingredients is not None else None
             new_tags = parse_tags_input(tags) if tags is not None else None
-            if scope is not None and scope not in ("personal", "shared"):
-                raise ValueError("可见范围必须为 personal 或 shared")
         except ValueError as exc:
             return f"❌ {exc}"
 
@@ -1728,7 +1978,7 @@ async def menu_tool(
             dish = await session.get(Dish, dish_id)
             if not dish:
                 return f"❌ 未找到菜品 ID: {dish_id}"
-            if not _can_modify(dish, account_id):
+            if not _can_manage_dish(dish):
                 return "❌ 无权修改此菜品"
 
             if name is not None:
@@ -1746,37 +1996,6 @@ async def menu_tool(
             if available is not None:
                 dish.available = available
 
-            if scope is not None or shared_with is not None:
-                if scope is not None:
-                    effective_scope = scope
-                elif shared_with:
-                    effective_scope = "shared"
-                else:
-                    effective_scope = dish.scope
-
-                if shared_with is None:
-                    effective_shared = shared_with_from_json(dish.shared_with)
-                else:
-                    resolved = await _resolve_shared_with(
-                        session, shared_with, effective_scope, group_id
-                    )
-                    effective_shared = shared_with_from_json(resolved)
-
-                if effective_scope == "personal":
-                    dish.scope = "personal"
-                    dish.shared_with = None
-                    dish.group_id = None
-                elif effective_shared:
-                    dish.scope = "shared"
-                    dish.shared_with = shared_with_to_json(effective_shared)
-                    dish.group_id = None
-                else:
-                    dish.scope = "shared"
-                    dish.shared_with = None
-                    dish.group_id = await creator_group_id(
-                        session, dish.created_by, account_id, group_id
-                    )
-
             dish.updated_at = datetime.now(timezone.utc)
             await session.commit()
             return f"✅ 已更新菜品「{dish.name}」"
@@ -1788,7 +2007,7 @@ async def menu_tool(
             dish = await session.get(Dish, dish_id)
             if not dish:
                 return f"❌ 未找到菜品 ID: {dish_id}"
-            if not _can_modify(dish, account_id):
+            if not _can_manage_dish(dish):
                 return "❌ 无权删除此菜品"
 
             dish_name = dish.name
@@ -1805,8 +2024,6 @@ async def menu_tool(
     if action == "create_order":
         if not items:
             return "❌ create_order 操作需要 items 参数（要点的菜）"
-        if scope is not None and scope not in ("personal", "shared"):
-            return "❌ 可见范围必须为 personal 或 shared"
 
         async with async_session_factory() as session:
             shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
@@ -1994,8 +2211,6 @@ async def menu_tool(
                     raise ValueError("菜单标题不能超过 100 个字符")
             if notes is not None and len(notes) > 500:
                 raise ValueError("备注不能超过 500 个字符")
-            if scope is not None and scope not in ("personal", "shared"):
-                raise ValueError("可见范围必须为 personal 或 shared")
         except ValueError as exc:
             return f"❌ {exc}"
 
@@ -2089,16 +2304,17 @@ async def menu_tool(
 # ==================== 长期记忆 ====================
 
 class MemoryToolInput(BaseModel):
-    """长期记忆参数。action: save 保存 / recall 检索 / delete 删除"""
-    action: Literal["save", "recall", "delete"] = Field(description="操作类型")
-    content: Optional[str] = Field(None, description="记忆内容，一条简洁的事实，如'主人喜欢喝美式咖啡'（save 时必填）")
-    category: Optional[str] = Field(None, description="类型（save 用）：user_fact 用户偏好/事实, important_date 重要日期, decision 决定, habit 习惯")
-    keywords: Optional[str] = Field(None, description="关键词，逗号分隔，用于后续检索，如'咖啡,偏好,饮品'（save 用）")
+    """长期记忆参数。action: save 保存 / recall 检索 / update 修改 / delete 删除"""
+    action: Literal["save", "recall", "update", "delete"] = Field(description="操作类型")
+    content: Optional[str] = Field(None, description="记忆内容，一条简洁的事实，如'主人喜欢喝美式咖啡'（save/update 时使用）")
+    category: Optional[str] = Field(None, description="类型（save/update 用）：user_fact 用户偏好/事实, important_date 重要日期, decision 决定, habit 习惯")
+    keywords: Optional[str] = Field(None, description="关键词，逗号分隔，用于后续检索，如'咖啡,偏好,饮品'（save/update 用）")
     query: Optional[str] = Field(None, description="搜索关键词（recall 时必填）")
-    memory_id: Optional[int] = Field(None, description="记忆ID（delete 时必填）")
+    memory_id: Optional[int] = Field(None, description="记忆ID（update/delete 时必填，可从 recall 获取）")
 
 
 @tool("memory_tool", args_schema=MemoryToolInput)
+@_guard_tool
 async def memory_tool(
     action: str,
     content: Optional[str] = None,
@@ -2107,9 +2323,10 @@ async def memory_tool(
     query: Optional[str] = None,
     memory_id: Optional[int] = None,
 ) -> str:
-    """长期记忆管理，记住用户提到的重要信息。action 可选值：save（保存）/ recall（检索相关记忆）/ delete（删除）。"""
+    """长期记忆管理，记住用户提到的重要信息。action 可选值：save（保存）/ recall（检索相关记忆）/ update（修改）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
+    _check_choice(category, MEMORY_CATEGORIES, "记忆类型")
 
     if action == "save":
         if not content:
@@ -2180,6 +2397,29 @@ async def memory_tool(
                 lines.append(f"  {emoji} [{m.id}] {m.content}")
             return "\n".join(lines)
 
+    if action == "update":
+        if memory_id is None:
+            return "❌ update 操作需要 memory_id 参数"
+        if content is None and category is None and keywords is None:
+            return "❌ 请提供要修改的 content / category / keywords"
+        async with async_session_factory() as session:
+            memory = await session.get(Memory, memory_id)
+            if not memory:
+                return f"❌ 未找到记忆 ID: {memory_id}"
+
+            account_id_int = int(account_id) if account_id.isdigit() else None
+            if memory.account_id != account_id_int:
+                return "❌ 无权修改此记忆"
+
+            if content is not None:
+                memory.content = content
+            if category is not None:
+                memory.category = category
+            if keywords is not None:
+                memory.keywords = keywords
+            await session.commit()
+            return f"✅ 已更新记忆「{memory.content}」"
+
     if action == "delete":
         if memory_id is None:
             return "❌ delete 操作需要 memory_id 参数"
@@ -2197,7 +2437,7 @@ async def memory_tool(
             await session.commit()
             return f"🗑️ 已删除记忆「{content}」"
 
-    return f"❌ 未知操作: {action}，可选: save/recall/delete"
+    return f"❌ 未知操作: {action}，可选: save/recall/update/delete"
 
 
 # ==================== 查询工具 ====================
@@ -2206,7 +2446,11 @@ async def memory_tool(
 def get_current_time() -> str:
     """获取当前时间"""
     now = _now_shanghai()
-    return f"🕐 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')} ({now.strftime('%A')})"
+    weekdays = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+    return (
+        f"🕐 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')} "
+        f"({weekdays[now.weekday()]})"
+    )
 
 
 @tool
@@ -2217,6 +2461,10 @@ def calculate(expression: str) -> str:
         expression: 数学表达式，如 "1 + 2 * 3"
     """
     try:
+        if len(expression) > 200:
+            return "❌ 表达式过长，请简化后再计算"
+        if "**" in expression:
+            return "❌ 暂不支持幂运算（**）"
         allowed_chars = set("0123456789+-*/.() ")
         if not all(c in allowed_chars for c in expression):
             return "❌ 表达式包含不允许的字符"

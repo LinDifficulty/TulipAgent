@@ -18,7 +18,10 @@ from ..models.dish_order import DishOrder, DishOrderItem
 from ..services import menu_service
 from ..sharing_utils import (
     build_access_filter,
+    build_group_only_filter,
+    can_access_group_item,
     can_access_item,
+    can_modify_group_item,
     can_modify_item,
     shared_with_from_json,
     shared_with_to_json,
@@ -105,8 +108,6 @@ class DishCreate(BaseModel):
     ingredients: list[MenuIngredient] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     available: bool = True
-    scope: str = "shared"
-    shared_with: Optional[list[str]] = None
 
     @field_validator("name")
     @classmethod
@@ -118,11 +119,6 @@ class DishCreate(BaseModel):
     def check_category(cls, v: str) -> str:
         menu_service.validate_category(v)
         return v
-
-    @field_validator("scope")
-    @classmethod
-    def check_scope(cls, v: str) -> str:
-        return _check_scope(v)
 
     @field_validator("description")
     @classmethod
@@ -161,8 +157,6 @@ class DishUpdate(BaseModel):
     ingredients: Optional[list[MenuIngredient]] = None
     tags: Optional[list[str]] = None
     available: Optional[bool] = None
-    scope: Optional[str] = None
-    shared_with: Optional[list[str]] = None
 
     @field_validator("name")
     @classmethod
@@ -174,11 +168,6 @@ class DishUpdate(BaseModel):
     def check_category(cls, v: Optional[str]) -> Optional[str]:
         menu_service.validate_category(v)
         return v
-
-    @field_validator("scope")
-    @classmethod
-    def check_scope(cls, v: Optional[str]) -> Optional[str]:
-        return _check_scope(v)
 
     @field_validator("description")
     @classmethod
@@ -219,8 +208,6 @@ class DishResponse(BaseModel):
     ingredients: list[MenuIngredient] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     available: bool
-    scope: str
-    shared_with: list[str] = Field(default_factory=list)
     created_by: str
     group_id: Optional[int]
     created_at: datetime
@@ -243,8 +230,6 @@ class DishResponse(BaseModel):
             ],
             tags=menu_service.tags_from_json(dish.tags),
             available=dish.available,
-            scope=dish.scope,
-            shared_with=shared_with_from_json(dish.shared_with),
             created_by=dish.created_by,
             group_id=dish.group_id,
             created_at=dish.created_at,
@@ -521,14 +506,14 @@ async def list_dishes(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取菜单库（同组共享 + 指定共享 + 个人）"""
+    """获取家庭菜单库（同组共享，与上传者无关）"""
     try:
         menu_service.validate_category(category)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     query = select(Dish).where(
-        build_access_filter(Dish, str(account.id), account.group_id)
+        build_group_only_filter(Dish, account.group_id)
     )
     if category:
         query = query.where(Dish.category == category)
@@ -555,12 +540,12 @@ async def create_dish(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """上传一道菜到菜单库"""
-    shared_with_json = (
-        shared_with_to_json(data.shared_with)
-        if data.scope == "shared" and data.shared_with
-        else None
-    )
+    """上传一道菜到家庭菜单库（任何家庭成员都可以上传）"""
+    if account.group_id is None:
+        raise HTTPException(
+            status_code=400, detail="请先加入家庭组，菜品会共享给全家人"
+        )
+
     dish = Dish(
         name=data.name,
         category=data.category,
@@ -571,12 +556,8 @@ async def create_dish(
         ),
         tags=menu_service.tags_to_json(data.tags),
         available=data.available,
-        scope=data.scope,
-        shared_with=shared_with_json,
         created_by=str(account.id),
-        group_id=account.group_id
-        if (data.scope == "shared" and not shared_with_json)
-        else None,
+        group_id=account.group_id,
     )
     db.add(dish)
     await db.commit()
@@ -592,7 +573,7 @@ async def get_dish(
 ):
     """查看菜品详情"""
     dish = await _get_dish_or_404(db, dish_id)
-    if not can_access_item(dish, account.id, account.group_id):
+    if not can_access_group_item(dish, account.group_id):
         raise HTTPException(status_code=403, detail="无权查看此菜品")
     return DishResponse.from_orm_model(dish)
 
@@ -604,9 +585,9 @@ async def update_dish(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """修改菜品（仅创建者或管理员）"""
+    """修改菜品（同组任何成员都可以修改）"""
     dish = await _get_dish_or_404(db, dish_id)
-    if not can_modify_item(dish, account.id, account.role == "admin"):
+    if not can_modify_group_item(dish, account.group_id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此菜品")
 
     fields = data.model_fields_set
@@ -638,36 +619,6 @@ async def update_dish(
             raise HTTPException(status_code=422, detail="上架状态不能为空")
         dish.available = data.available
 
-    if "scope" in fields or "shared_with" in fields:
-        if "scope" in fields:
-            if data.scope is None:
-                raise HTTPException(status_code=422, detail="可见范围不能为空")
-            effective_scope = data.scope
-        elif "shared_with" in fields and data.shared_with:
-            effective_scope = "shared"
-        else:
-            effective_scope = dish.scope
-
-        if "shared_with" in fields:
-            effective_shared = data.shared_with or []
-        else:
-            effective_shared = shared_with_from_json(dish.shared_with)
-
-        if effective_scope == "personal":
-            dish.scope = "personal"
-            dish.shared_with = None
-            dish.group_id = None
-        elif effective_shared:
-            dish.scope = "shared"
-            dish.shared_with = shared_with_to_json(effective_shared)
-            dish.group_id = None
-        else:
-            dish.scope = "shared"
-            dish.shared_with = None
-            dish.group_id = await menu_service.creator_group_id(
-                db, dish.created_by, str(account.id), account.group_id
-            )
-
     dish.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(dish)
@@ -680,9 +631,9 @@ async def delete_dish(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """从菜单库删除菜品（已生成的菜单保留菜品快照）"""
+    """从家庭菜单库删除菜品（同组任何成员都可以删除）"""
     dish = await _get_dish_or_404(db, dish_id)
-    if not can_modify_item(dish, account.id, account.role == "admin"):
+    if not can_modify_group_item(dish, account.group_id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权删除此菜品")
 
     name = dish.name

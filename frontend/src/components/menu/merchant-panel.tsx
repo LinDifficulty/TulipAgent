@@ -10,6 +10,7 @@ import {
   type MenuOrderData,
 } from "@/lib/api";
 import { useAuth } from "@/contexts/auth-context";
+import { useBackHandler } from "@/lib/back-navigation";
 import {
   CATEGORY_LABELS,
   CATEGORY_STYLES,
@@ -66,12 +67,18 @@ export function MerchantPanel({
   onToggleAvailable,
   onOpenOrder,
 }: MerchantPanelProps) {
-  const { account, isAdmin } = useAuth();
+  const { account } = useAuth();
   const [tab, setTab] = useState<MerchantTab>("dishes");
   const [search, setSearch] = useState("");
 
-  const canManageDish = (dish: DishData) =>
-    isAdmin || (!!account && String(dish.created_by) === String(account.id));
+  // 安卓返回键：先回到「菜品管理」标签页
+  useBackHandler(() => {
+    if (tab !== "dishes") {
+      setTab("dishes");
+      return true;
+    }
+    return false;
+  });
 
   const sortedDishes = useMemo(() => {
     return [...dishes].sort((a, b) => {
@@ -112,7 +119,7 @@ export function MerchantPanel({
           <div className="min-w-0 flex-1">
             <p className="text-sm font-bold text-foreground">商家管理</p>
             <p className="truncate text-[10px] text-muted-foreground">
-              上传菜品、上下架、看家人想吃什么
+              菜品全家共享，任何人都能上传和修改
             </p>
           </div>
           <button
@@ -229,7 +236,6 @@ export function MerchantPanel({
             ) : (
               <div className="space-y-2">
                 {filteredDishes.map((dish) => {
-                  const manageable = canManageDish(dish);
                   const toggling = togglingDishId === dish.id;
                   const categoryStyle =
                     CATEGORY_STYLES[dish.category] ?? CATEGORY_STYLES.other;
@@ -294,55 +300,45 @@ export function MerchantPanel({
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1">
-                            {manageable && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => onEditDish(dish)}
-                                  className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-primary"
-                                  aria-label={`编辑${dish.name}`}
-                                >
-                                  <Pencil className="h-3.5 w-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteDish(dish)}
-                                  className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                                  aria-label={`删除${dish.name}`}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => onEditDish(dish)}
+                              className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-primary"
+                              aria-label={`编辑${dish.name}`}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteDish(dish)}
+                              className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                              aria-label={`删除${dish.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
 
-                            {manageable ? (
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={dish.available}
-                                aria-label={`${dish.name}是否可点`}
-                                disabled={toggling}
-                                onClick={() => onToggleAvailable(dish)}
-                                className={`relative h-5 w-9 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-50 ${
-                                  dish.available
-                                    ? "bg-emerald-500"
-                                    : "bg-muted-foreground/30"
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={dish.available}
+                              aria-label={`${dish.name}是否可点`}
+                              disabled={toggling}
+                              onClick={() => onToggleAvailable(dish)}
+                              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-50 ${
+                                dish.available
+                                  ? "bg-emerald-500"
+                                  : "bg-muted-foreground/30"
+                              }`}
+                            >
+                              <span
+                                className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all duration-200 ${
+                                  dish.available ? "left-[18px]" : "left-0.5"
                                 }`}
-                              >
-                                <span
-                                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all duration-200 ${
-                                    dish.available ? "left-[18px]" : "left-0.5"
-                                  }`}
-                                />
-                                {toggling && (
-                                  <Loader2 className="absolute inset-0 m-auto h-3 w-3 animate-spin text-white" />
-                                )}
-                              </button>
-                            ) : (
-                              <span className="text-[10px] text-muted-foreground/60">
-                                {dish.available ? "可点" : "已下架"}
-                              </span>
-                            )}
+                              />
+                              {toggling && (
+                                <Loader2 className="absolute inset-0 m-auto h-3 w-3 animate-spin text-white" />
+                              )}
+                            </button>
                           </div>
                         </div>
                       </div>

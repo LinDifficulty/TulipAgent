@@ -166,6 +166,62 @@ async def init_db():
                 await conn.execute(text("ALTER TABLE dish_orders DROP COLUMN status"))
         except Exception:
             logger.warning("Dish orders status column migration skipped (table may not exist yet)")
+        # 自动迁移：家庭小馆菜品改为「只按家庭组共享」——
+        # 同组任何人都可以上传/修改，不再存在个人或指定共享，
+        # 因此移除 scope / shared_with 列，并把历史菜品归到创建者当前家庭组
+        try:
+            info_result = await conn.execute(text("PRAGMA table_info(dishes)"))
+            dish_columns = {row[1] for row in info_result.fetchall()}
+            if dish_columns & {"scope", "shared_with"}:
+                await conn.execute(text("DROP TABLE IF EXISTS dishes_group_only"))
+                await conn.execute(text("""
+                    CREATE TABLE dishes_group_only (
+                        id INTEGER NOT NULL,
+                        name VARCHAR(100) NOT NULL,
+                        category VARCHAR(20) NOT NULL,
+                        description TEXT,
+                        image_url VARCHAR(500),
+                        ingredients TEXT,
+                        tags TEXT,
+                        available BOOLEAN NOT NULL,
+                        created_by VARCHAR(50) NOT NULL,
+                        group_id INTEGER REFERENCES user_groups (id),
+                        created_at DATETIME NOT NULL,
+                        updated_at DATETIME,
+                        PRIMARY KEY (id)
+                    )
+                """))
+                await conn.execute(text("""
+                    INSERT INTO dishes_group_only (
+                        id, name, category, description, image_url, ingredients,
+                        tags, available, created_by, group_id, created_at, updated_at
+                    )
+                    SELECT
+                        id, name, category, description, image_url, ingredients,
+                        tags, available, created_by,
+                        COALESCE(
+                            group_id,
+                            (SELECT a.group_id FROM accounts a
+                             WHERE CAST(a.id AS TEXT) = dishes.created_by)
+                        ),
+                        created_at, updated_at
+                    FROM dishes
+                """))
+                await conn.execute(text("DROP TABLE dishes"))
+                await conn.execute(
+                    text("ALTER TABLE dishes_group_only RENAME TO dishes")
+                )
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_dishes_group_category "
+                    "ON dishes (group_id, category)"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_dishes_creator "
+                    "ON dishes (created_by)"
+                ))
+                logger.info("Dishes migrated to group-only sharing")
+        except Exception:
+            logger.warning("Dishes group-only migration skipped (table may not exist yet)")
 
 
 async def close_db():
