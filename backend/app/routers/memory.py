@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +13,8 @@ from ..auth import get_current_account
 
 router = APIRouter(prefix="/api/memories", tags=["memories"])
 
+MEMORY_CATEGORIES = ("user_fact", "important_date", "decision", "habit")
+
 
 class MemoryCreate(BaseModel):
     """创建记忆请求"""
@@ -20,12 +22,44 @@ class MemoryCreate(BaseModel):
     category: str = "user_fact"  # user_fact / important_date / decision / habit
     keywords: Optional[str] = None
 
+    @field_validator("content")
+    @classmethod
+    def check_content(cls, v: str) -> str:
+        text = v.strip()
+        if not text:
+            raise ValueError("记忆内容不能为空")
+        return text
+
+    @field_validator("category")
+    @classmethod
+    def check_category(cls, v: str) -> str:
+        if v not in MEMORY_CATEGORIES:
+            raise ValueError(f"记忆类型必须为 {' / '.join(MEMORY_CATEGORIES)}")
+        return v
+
 
 class MemoryUpdate(BaseModel):
     """更新记忆请求"""
     content: Optional[str] = None
     category: Optional[str] = None
     keywords: Optional[str] = None
+
+    @field_validator("content")
+    @classmethod
+    def check_content(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        text = v.strip()
+        if not text:
+            raise ValueError("记忆内容不能为空")
+        return text
+
+    @field_validator("category")
+    @classmethod
+    def check_category(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in MEMORY_CATEGORIES:
+            raise ValueError(f"记忆类型必须为 {' / '.join(MEMORY_CATEGORIES)}")
+        return v
 
 
 class MemoryResponse(BaseModel):
@@ -104,8 +138,8 @@ async def update_memory(
     if not memory:
         raise HTTPException(status_code=404, detail="记忆不存在")
 
-    # 权限检查
-    if memory.account_id != account.id:
+    # 权限检查：创建者或管理员
+    if memory.account_id != account.id and account.role != "admin":
         raise HTTPException(status_code=403, detail="无权修改此记忆")
 
     if data.content is not None:
@@ -131,7 +165,8 @@ async def delete_memory(
     if not memory:
         raise HTTPException(status_code=404, detail="记忆不存在")
 
-    if memory.account_id != account.id:
+    # 权限检查：创建者或管理员
+    if memory.account_id != account.id and account.role != "admin":
         raise HTTPException(status_code=403, detail="无权删除此记忆")
 
     await db.delete(memory)

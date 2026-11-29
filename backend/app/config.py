@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     # DeepSeek API 配置
     DEEPSEEK_API_KEY: str = ""
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
-    DEEPSEEK_MODEL: str = "deepseek-chat"
+    DEEPSEEK_MODEL: str = "deepseek-flash"
 
     # 本地模型配置 (Ollama)
     OLLAMA_BASE_URL: str = "http://localhost:11434"
@@ -40,6 +40,22 @@ class Settings(BaseSettings):
     # LLM 通用配置
     LLM_TEMPERATURE: float = 0.7
     LLM_MAX_TOKENS: int = 2000
+
+    # 聊天附件
+    CHAT_UPLOAD_MAX_MB: int = 20                 # 单个附件上限（MB）
+    CHAT_MAX_EXTRACT_CHARS: int = 20000          # 单个文件提取文本上限（字符）
+    CHAT_MAX_TOTAL_EXTRACT_CHARS: int = 40000    # 单条消息注入附件文本总上限（字符）
+
+    # 视觉/识图
+    # 主聊天模型是否直接接收图片: auto / true / false
+    LLM_VISION_ENABLED: str = "auto"
+    # 独立视觉模型（主模型不支持识图时，用它把图片转成文字描述）
+    # 留空且 provider=deepseek 时自动使用 DEEPSEEK_VISION_MODEL
+    VISION_PROVIDER: str = ""      # 留空沿用 LLM_PROVIDER
+    VISION_MODEL: str = ""
+    VISION_API_KEY: str = ""       # 留空沿用当前 provider 的 key
+    VISION_BASE_URL: str = ""      # 留空沿用当前 provider 的 base_url
+    DEEPSEEK_VISION_MODEL: str = "deepseek-flash"
 
     # 向量数据库配置
     CHROMA_COLLECTION_NAME: str = "tulipagent_memory"

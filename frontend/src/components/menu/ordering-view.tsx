@@ -9,6 +9,7 @@ import {
   type GroupMember,
   type MenuOrderData,
 } from "@/lib/api";
+import { ImagePreview } from "@/components/ui/image-preview";
 import { QuantityStepper } from "./quantity-stepper";
 import { OrderRecordsDialog } from "./order-records-dialog";
 import { useBackHandler } from "@/lib/back-navigation";
@@ -308,11 +309,17 @@ export function OrderingView({
                         <div key={dish.id} className="flex gap-3 px-3 py-3.5">
                           <div className="relative h-[88px] w-[88px] shrink-0 overflow-hidden rounded-xl bg-muted md:h-24 md:w-24">
                             {dish.image_url ? (
-                              <img
+                              <ImagePreview
                                 src={menuFileUrl(dish.image_url)}
                                 alt={dish.name}
-                                className="h-full w-full object-cover"
-                              />
+                                className="block h-full w-full cursor-zoom-in"
+                              >
+                                <img
+                                  src={menuFileUrl(dish.image_url)}
+                                  alt={dish.name}
+                                  className="h-full w-full object-cover"
+                                />
+                              </ImagePreview>
                             ) : (
                               <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-orange-50 to-amber-100 dark:from-orange-950/30 dark:to-amber-950/20">
                                 <Utensils className="h-7 w-7 text-orange-300/70 dark:text-orange-700/60" />
@@ -434,11 +441,17 @@ export function OrderingView({
                   <div key={dish.id} className="flex items-center gap-3 px-4 py-3">
                     <div className="h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-muted">
                       {dish.image_url ? (
-                        <img
+                        <ImagePreview
                           src={menuFileUrl(dish.image_url)}
                           alt={dish.name}
-                          className="h-full w-full object-cover"
-                        />
+                          className="block h-full w-full cursor-zoom-in"
+                        >
+                          <img
+                            src={menuFileUrl(dish.image_url)}
+                            alt={dish.name}
+                            className="h-full w-full object-cover"
+                          />
+                        </ImagePreview>
                       ) : (
                         <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-orange-50 to-amber-100 dark:from-orange-950/30 dark:to-amber-950/20">
                           <Utensils className="h-5 w-5 text-orange-300/70 dark:text-orange-700/60" />

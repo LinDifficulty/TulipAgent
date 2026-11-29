@@ -805,7 +805,7 @@ async def add_order_items(
 ):
     """继续点菜：往未完成的菜单里加菜"""
     order = await _get_order_or_404(db, order_id)
-    if not can_access_item(order, account.id, account.group_id):
+    if not (account.role == "admin" or can_access_item(order, account.id, account.group_id)):
         raise HTTPException(status_code=403, detail="无权操作此菜单")
     if not data.items:
         raise HTTPException(status_code=422, detail="请至少点一道菜")
@@ -840,7 +840,7 @@ async def update_order_item(
 ):
     """修改菜单里某道菜的数量或备注"""
     order = await _get_order_or_404(db, order_id)
-    if not can_access_item(order, account.id, account.group_id):
+    if not (account.role == "admin" or can_access_item(order, account.id, account.group_id)):
         raise HTTPException(status_code=403, detail="无权操作此菜单")
 
     item = await db.get(DishOrderItem, item_id)
@@ -877,7 +877,7 @@ async def delete_order_item(
 ):
     """从菜单里去掉一道菜"""
     order = await _get_order_or_404(db, order_id)
-    if not can_access_item(order, account.id, account.group_id):
+    if not (account.role == "admin" or can_access_item(order, account.id, account.group_id)):
         raise HTTPException(status_code=403, detail="无权操作此菜单")
 
     item = await db.get(DishOrderItem, item_id)
@@ -906,7 +906,7 @@ async def generate_order_shopping_list(
 ):
     """根据菜单里的食材生成购物清单"""
     order = await _get_order_or_404(db, order_id)
-    if not can_access_item(order, account.id, account.group_id):
+    if not (account.role == "admin" or can_access_item(order, account.id, account.group_id)):
         raise HTTPException(status_code=403, detail="无权操作此菜单")
 
     items = await menu_service.fetch_order_items(db, order_id)

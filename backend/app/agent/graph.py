@@ -1,5 +1,6 @@
 """LangGraph Agent 工作流"""
 import logging
+from datetime import datetime, timezone
 from typing import Annotated, Sequence, TypedDict
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.graph import StateGraph, END
@@ -12,14 +13,15 @@ from ..models.memory import Memory
 from .tools import get_all_tools
 from .prompts import get_system_prompt
 from .llm_factory import get_llm
-from .memory_utils import score_memory_relevance
+from .memory_utils import (
+    FALLBACK_MEMORY_COUNT,
+    MAX_MEMORY_CONTEXT,
+    MIN_RELEVANCE_SCORE,
+    score_memory_relevance,
+)
+from .message_utils import content_to_text
 
 logger = logging.getLogger(__name__)
-
-# 记忆注入参数
-MAX_MEMORY_CONTEXT = 10        # 最多注入的上下文记忆条数
-MIN_RELEVANCE_SCORE = 0.05     # 相关记忆最低分（满分 1.0），低于则视为无关
-FALLBACK_MEMORY_COUNT = 5      # 无相关命中时退回最近 N 条
 
 
 # Agent 状态
@@ -48,10 +50,18 @@ async def _get_user_nickname(account_id: str) -> str:
 
 
 def _last_user_message(messages: Sequence[BaseMessage]) -> str:
-    """取最近一条用户消息内容，用于记忆相关性评分"""
+    """取最近一条用户消息中「用户实际输入的文字」，用于记忆相关性评分。
+
+    多模态消息的 content 里可能混有图片 base64 和整份附件正文，
+    直接参与 n-gram 评分会稀释用户问题、导致相关记忆被过滤。
+    发送时把用户原文写入 additional_kwargs["user_text"]，这里优先使用它。
+    """
     for msg in reversed(messages):
         if isinstance(msg, HumanMessage) and not getattr(msg, "tool_calls", None):
-            return str(msg.content or "")
+            user_text = (getattr(msg, "additional_kwargs", None) or {}).get("user_text")
+            if isinstance(user_text, str) and user_text.strip():
+                return user_text
+            return content_to_text(msg.content)
     return ""
 
 
@@ -91,6 +101,13 @@ async def _get_memory_context(account_id: str, group_id: int | None, user_messag
         if not top_memories:
             # 稳定排序下同分保持时间新→旧，取最近几条即可
             top_memories = memories[:FALLBACK_MEMORY_COUNT]
+
+        # 自动注入的记忆也记录使用时间，与 memory_tool(recall) 行为一致
+        if top_memories:
+            now = datetime.now(timezone.utc)
+            for memory in top_memories:
+                memory.last_used_at = now
+            await session.commit()
 
         category_labels = {
             "user_fact": "用户偏好/事实",

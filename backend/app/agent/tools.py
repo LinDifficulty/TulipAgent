@@ -19,7 +19,7 @@ from typing import Literal, Optional
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
-from sqlalchemy import select, or_, case, update
+from sqlalchemy import select, or_, case, delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,7 +52,13 @@ from ..sharing_utils import (
     shared_with_to_json,
 )
 from .context import current_account_id, current_group_id, current_is_admin
-from .memory_utils import score_memory_relevance
+from .file_tools import file_tool
+from .memory_utils import (
+    FALLBACK_MEMORY_COUNT,
+    MAX_MEMORY_CONTEXT,
+    MIN_RELEVANCE_SCORE,
+    score_memory_relevance,
+)
 
 # 上海时区 (UTC+8)
 SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -269,6 +275,19 @@ async def _resolve_shared_with(
     return shared_with_to_json(unique)
 
 
+def _sharing_label(item) -> str:
+    """列表里的共享范围简述（个人 / 家庭组 / 指定共享）。"""
+    scope = getattr(item, "scope", None)
+    if scope == "personal":
+        return "个人"
+    shared = shared_with_from_json(getattr(item, "shared_with", None))
+    if shared:
+        return f"共享给 {','.join(shared)}"
+    if getattr(item, "group_id", None):
+        return "家庭组"
+    return "共享"
+
+
 # ==================== 日程 ====================
 
 class ScheduleToolInput(BaseModel):
@@ -280,12 +299,12 @@ class ScheduleToolInput(BaseModel):
     end_time: Optional[str] = Field(None, description="结束时间，格式：YYYY-MM-DD HH:MM（可选，update 时传空字符串可清除）")
     description: Optional[str] = Field(None, description="事件描述（可选）")
     all_day: Optional[bool] = Field(None, description="是否全天事件（可选，默认False）")
-    remind_before: Optional[int] = Field(None, description="提前提醒分钟数，默认30")
-    repeat_rule: Optional[str] = Field(None, description="重复规则（none/daily/weekly/monthly/yearly）")
+    remind_before: Optional[int] = Field(None, description="提前提醒分钟数，默认30（仅保存，当前版本不会主动推送提醒）")
+    repeat_rule: Optional[str] = Field(None, description="重复规则（none/daily/weekly/monthly/yearly；仅保存，当前版本不会自动展开重复日程）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
     shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
-    start_date: Optional[str] = Field(None, description="查询开始日期，格式：YYYY-MM-DD（list 用，默认今天）")
-    end_date: Optional[str] = Field(None, description="查询结束日期，格式：YYYY-MM-DD（list 用，默认7天后）")
+    start_date: Optional[str] = Field(None, description="查询开始日期，格式：YYYY-MM-DD（list 用，不传则不限；只传一端时可查全部后续日程）")
+    end_date: Optional[str] = Field(None, description="查询结束日期，格式：YYYY-MM-DD（list 用，不传则不限；与 start_date 同时传时查询该区间）")
 
 
 @tool("schedule_tool", args_schema=ScheduleToolInput)
@@ -315,6 +334,9 @@ async def schedule_tool(
     if action == "create":
         if not title or not start_time:
             return "❌ 创建日程需要 title 和 start_time 参数"
+        cleaned_title = title.strip()
+        if not cleaned_title:
+            return "❌ 事件标题不能为空"
         _check_scope(scope)
         if remind_before is not None and remind_before < 0:
             raise ValueError("提前提醒分钟数不能为负数")
@@ -325,7 +347,7 @@ async def schedule_tool(
         async with async_session_factory() as session:
             shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
             event = Event(
-                title=title,
+                title=cleaned_title,
                 description=description,
                 start_time=parsed_start,
                 end_time=parsed_end,
@@ -339,7 +361,16 @@ async def schedule_tool(
             )
             session.add(event)
             await session.commit()
-            return f"✅ 已创建事件「{title}」，时间：{start_time}"
+            caveats = []
+            if repeat_rule not in (None, "none"):
+                caveats.append("重复规则已保存，但当前版本不会自动展开重复日程")
+            if remind_before is not None:
+                caveats.append("提前提醒已保存，但当前版本不会主动推送提醒")
+            warning = f"\n⚠️ {'；'.join(caveats)}" if caveats else ""
+            return (
+                f"✅ 已创建事件「{cleaned_title}」[{event.id}]，时间：{start_time}"
+                f"{warning}"
+            )
 
     if action == "list":
         async with async_session_factory() as session:
@@ -347,40 +378,67 @@ async def schedule_tool(
             # 可见：自己创建的 + 组内共享 + 指定共享给自己的
             query = query.where(build_access_filter(Event, account_id, group_id))
 
-            if start_date:
-                start = _parse_datetime(f"{start_date.strip()} 00:00", "查询开始日期")
-            else:
-                start = _now_shanghai().replace(
-                    hour=0, minute=0, second=0, microsecond=0, tzinfo=None
-                )
-
-            if end_date:
-                # 将结束日期设为当天 23:59:59，确保包含该日全天的事件
-                end = _parse_datetime(f"{end_date.strip()} 23:59:59", "查询结束日期")
-            else:
-                # 默认查询 7 天内，包含第 7 天全天
-                end = (start + timedelta(days=7)).replace(hour=23, minute=59, second=59)
-
-            if start > end:
+            start = (
+                _parse_datetime(f"{start_date.strip()} 00:00", "查询开始日期")
+                if start_date
+                else None
+            )
+            end = (
+                _parse_datetime(f"{end_date.strip()} 23:59:59", "查询结束日期")
+                if end_date
+                else None
+            )
+            if start is not None and end is not None and start > end:
                 raise ValueError("查询开始日期不能晚于结束日期")
 
-            # 匹配：事件开始时间在范围内 或 跨天事件（end_time 在范围内）
-            query = query.where(or_(
-                Event.start_time.between(start, end),
-                Event.end_time.between(start, end),
-            ))
+            # 与 router 保持一致：只在显式传入时加边界；
+            # 两边都传时匹配事件开始或结束落在区间内的跨天事件。
+            if start is not None and end is not None:
+                query = query.where(or_(
+                    Event.start_time.between(start, end),
+                    Event.end_time.between(start, end),
+                ))
+            elif start is not None:
+                query = query.where(Event.start_time >= start)
+            elif end is not None:
+                query = query.where(Event.start_time <= end)
 
             query = query.order_by(Event.start_time)
             result = await session.execute(query)
             events = result.scalars().all()
 
             if not events:
-                return "📅 暂无日程安排"
+                return "📅 该范围内暂无日程" if (start or end) else "📅 暂无日程安排"
 
+            repeat_labels = {
+                "daily": "每天",
+                "weekly": "每周",
+                "monthly": "每月",
+                "yearly": "每年",
+            }
             lines = ["📅 日程列表："]
             for e in events:
-                time_str = "全天" if e.all_day else e.start_time.strftime("%m-%d %H:%M")
-                lines.append(f"  • {time_str} - {e.title}")
+                if e.all_day:
+                    time_str = f"{e.start_time.strftime('%m-%d')} 全天"
+                else:
+                    time_str = e.start_time.strftime("%m-%d %H:%M")
+                    if e.end_time:
+                        if e.end_time.date() == e.start_time.date():
+                            time_str += e.end_time.strftime("~%H:%M")
+                        else:
+                            time_str += e.end_time.strftime("~%m-%d %H:%M")
+                meta = []
+                repeat = repeat_labels.get(e.repeat_rule)
+                if repeat:
+                    meta.append(repeat)
+                meta.append(_sharing_label(e))
+                if e.description:
+                    desc = e.description.strip().replace("\n", " ")
+                    if len(desc) > 60:
+                        desc = desc[:60] + "…"
+                    meta.append(desc)
+                suffix = f"（{'，'.join(meta)}）" if meta else ""
+                lines.append(f"  • [{e.id}] {time_str} - {e.title}{suffix}")
             return "\n".join(lines)
 
     if action == "update":
@@ -397,7 +455,10 @@ async def schedule_tool(
                 return "❌ 无权编辑此事件"
 
             if title is not None:
-                event.title = title
+                cleaned_title = title.strip()
+                if not cleaned_title:
+                    return "❌ 事件标题不能为空"
+                event.title = cleaned_title
             if start_time is not None:
                 event.start_time = _parse_datetime(start_time, "开始时间")
             if end_time and end_time.strip():
@@ -420,7 +481,13 @@ async def schedule_tool(
 
             event.updated_at = datetime.now(timezone.utc)
             await session.commit()
-            return f"✅ 已更新事件「{event.title}」"
+            caveats = []
+            if repeat_rule not in (None, "none"):
+                caveats.append("重复规则已保存，但当前版本不会自动展开重复日程")
+            if remind_before is not None:
+                caveats.append("提前提醒已保存，但当前版本不会主动推送提醒")
+            warning = f"\n⚠️ {'；'.join(caveats)}" if caveats else ""
+            return f"✅ 已更新事件「{event.title}」[{event.id}]{warning}"
 
     if action == "delete":
         if event_id is None:
@@ -435,7 +502,7 @@ async def schedule_tool(
 
             await session.delete(event)
             await session.commit()
-            return f"✅ 已删除事件「{event.title}」"
+            return f"✅ 已删除事件「{event.title}」[{event_id}]"
 
     return f"❌ 未知操作: {action}，可选: create/list/update/delete"
 
@@ -491,7 +558,7 @@ async def todo_tool(
             )
             session.add(todo)
             await session.commit()
-            return f"✅ 已添加待办「{title}」"
+            return f"✅ 已添加待办「{title}」[{todo.id}]"
 
     if action == "list":
         show_completed = bool(completed)
@@ -525,7 +592,20 @@ async def todo_tool(
                 status = "✅" if t.completed else "⬜"
                 p_emoji = {"high": "🔴", "medium": "🟡", "low": "🟢"}.get(t.priority, "⚪")
                 due = f" (截止: {t.due_date})" if t.due_date else ""
-                lines.append(f"  {status} {p_emoji} {t.title}{due}")
+                desc = ""
+                if t.description:
+                    text = t.description.strip().replace("\n", " ")
+                    if len(text) > 60:
+                        text = text[:60] + "…"
+                    desc = f" — {text}"
+                completed_at = ""
+                if t.completed and t.completed_at:
+                    local = _to_shanghai(t.completed_at)
+                    completed_at = f" (完成于 {local.strftime('%m-%d %H:%M')})"
+                lines.append(
+                    f"  {status} {p_emoji} [{t.id}] {t.title}{due}{desc}{completed_at}"
+                    f" · {_sharing_label(t)}"
+                )
             return "\n".join(lines)
 
     if action == "update":
@@ -611,12 +691,12 @@ async def todo_tool(
 # ==================== 快递 ====================
 
 class PackageToolInput(BaseModel):
-    """快递管理参数。action: add 添加 / list 查询 / refresh 刷新 / update 修改 / delete 删除"""
-    action: Literal["add", "list", "refresh", "update", "delete"] = Field(description="操作类型")
-    package_id: Optional[int] = Field(None, description="快递ID（refresh/update/delete 时必填）")
+    """快递管理参数。action: add 添加 / list 查询 / detail 详情 / refresh 刷新 / update 修改 / delete 删除"""
+    action: Literal["add", "list", "detail", "refresh", "update", "delete"] = Field(description="操作类型")
+    package_id: Optional[int] = Field(None, description="快递ID（detail/refresh/update/delete 时必填）")
     tracking_number: Optional[str] = Field(None, description="快递单号（add 时必填）")
     item_name: Optional[str] = Field(None, description="物品名称/描述（add 时必填）")
-    phone: Optional[str] = Field(None, description="手机号（可选，顺丰/中通等快递公司查询需要完整手机号）")
+    phone: Optional[str] = Field(None, description="手机号（可选；目前仅记录，不会传入快递100查询接口，暂不支持短信验证码流程）")
     show_all: Optional[bool] = Field(None, description="是否显示所有快递包括已签收（list 用，默认只显示未签收）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
     shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
@@ -634,7 +714,7 @@ async def package_tool(
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """快递包裹管理。action 可选值：add（添加并自动识别快递公司、查询状态）/ list（查询）/ refresh（手动刷新状态）/ update（修改记录）/ delete（删除）。"""
+    """快递包裹管理。action 可选值：add（添加并自动识别快递公司、查询状态）/ list（查询）/ detail（查看详情和物流轨迹）/ refresh（手动刷新状态）/ update（修改记录）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_scope(scope)
@@ -680,7 +760,7 @@ async def package_tool(
             )
             session.add(package)
             await session.commit()
-            return f"📦 已添加快递「{item_name}」\n  单号：{tracking_number}\n  快递公司：{carrier_name}\n  当前状态：{tracking_data['status']}"
+            return f"📦 已添加快递「{item_name}」[{package.id}]\n  单号：{tracking_number}\n  快递公司：{carrier_name}\n  当前状态：{tracking_data['status']}"
 
     if action == "list":
         async with async_session_factory() as session:
@@ -694,6 +774,8 @@ async def package_tool(
             packages = result.scalars().all()
 
             if not packages:
+                if not show_all:
+                    return "📦 暂无未签收快递（如需查看已签收记录，请传 show_all=true）"
                 return "📦 暂无快递"
 
             status_emoji = {
@@ -708,7 +790,62 @@ async def package_tool(
             for p in packages:
                 emoji = status_emoji.get(p.status, "📦")
                 carrier = f" ({p.carrier_name})" if p.carrier_name else ""
-                lines.append(f"  {emoji} [{p.id}] {p.item_name} - {p.tracking_number}{carrier} - {p.status}")
+                latest = f" · {p.last_update}" if p.last_update else ""
+                lines.append(
+                    f"  {emoji} [{p.id}] {p.item_name} - {p.tracking_number}"
+                    f"{carrier} - {p.status}{latest}"
+                )
+            return "\n".join(lines)
+
+    if action == "detail":
+        if package_id is None:
+            return "❌ detail 操作需要 package_id 参数"
+        async with async_session_factory() as session:
+            package = await session.get(Package, package_id)
+            if not package:
+                return f"❌ 未找到快递 ID: {package_id}"
+            if not _can_act(package, account_id, group_id):
+                return "❌ 无权查看此快递"
+
+            if package.scope == "personal":
+                share_label = "仅自己可见"
+            elif package.shared_with:
+                shared_ids = shared_with_from_json(package.shared_with)
+                share_label = f"指定共享给 {', '.join(shared_ids)}"
+            else:
+                share_label = "家庭组共享"
+
+            lines = [
+                f"📦 [{package.id}] {package.item_name}",
+                f"单号：{package.tracking_number}",
+                f"快递公司：{package.carrier_name or '未知'}",
+                f"状态：{package.status}",
+            ]
+            if package.phone:
+                lines.append(f"手机号：{package.phone}")
+            lines.append(f"共享范围：{share_label}")
+            lines.append(f"创建者ID：{package.created_by}")
+            if package.last_update:
+                lines.append(f"最新信息：{package.last_update}")
+
+            tracking: list = []
+            if package.tracking_info:
+                try:
+                    tracking = json.loads(package.tracking_info)
+                except (json.JSONDecodeError, TypeError):
+                    tracking = []
+            if not isinstance(tracking, list):
+                tracking = []
+            if tracking:
+                lines.append("物流轨迹：")
+                for entry in tracking[:10]:
+                    time_text = entry.get("time", "") if isinstance(entry, dict) else ""
+                    context_text = entry.get("context", "") if isinstance(entry, dict) else str(entry)
+                    lines.append(f"  • {time_text} {context_text}".rstrip())
+                if len(tracking) > 10:
+                    lines.append(f"  ……共 {len(tracking)} 条，仅显示最近 10 条")
+            else:
+                lines.append("暂无物流轨迹")
             return "\n".join(lines)
 
     if action == "refresh":
@@ -727,6 +864,9 @@ async def package_tool(
             package.status = data["status"]
             package.last_update = data["last_update"]
             package.tracking_info = json.dumps(data["tracking_info"], ensure_ascii=False)
+            if data.get("carrier_code") and package.carrier_code in (None, "", "unknown"):
+                package.carrier_code = data["carrier_code"]
+                package.carrier_name = data.get("carrier_name")
             package.updated_at = datetime.now(timezone.utc)
             await session.commit()
 
@@ -746,6 +886,7 @@ async def package_tool(
             old_name = package.item_name
             old_number = package.tracking_number
             old_phone = package.phone
+            old_sharing = (package.scope, package.shared_with, package.group_id)
 
             if phone is not None:
                 package.phone = phone or None
@@ -787,6 +928,18 @@ async def package_tool(
             if old_phone != package.phone:
                 changes.append(f"手机号: {old_phone or '无'} → {package.phone or '无'}")
 
+            if old_sharing != (package.scope, package.shared_with, package.group_id):
+                def _share_text(scope, shared, group):
+                    if scope == "personal":
+                        return "仅自己可见"
+                    if shared:
+                        return f"指定共享给 {', '.join(shared_with_from_json(shared))}"
+                    return "家庭组共享" if group else "共享"
+                changes.append(
+                    f"共享范围: {_share_text(*old_sharing)} → "
+                    f"{_share_text(package.scope, package.shared_with, package.group_id)}"
+                )
+
             if not changes:
                 return f"✅ 快递「{package.item_name}」无变更"
             return f"✅ 已修改快递「{package.item_name}」\n  " + "\n  ".join(changes)
@@ -808,7 +961,7 @@ async def package_tool(
             await session.commit()
             return f"✅ 已删除快递「{name}」({number})"
 
-    return f"❌ 未知操作: {action}，可选: add/list/refresh/update/delete"
+    return f"❌ 未知操作: {action}，可选: add/list/detail/refresh/update/delete"
 
 
 # ==================== 纪念日 ====================
@@ -818,7 +971,7 @@ class AnniversaryToolInput(BaseModel):
     action: Literal["add", "list", "update", "delete"] = Field(description="操作类型")
     anniversary_id: Optional[int] = Field(None, description="纪念日ID（update/delete 时必填）")
     title: Optional[str] = Field(None, description="纪念日名称（add 时必填）")
-    date: Optional[str] = Field(None, description="日期，格式：YYYY-MM-DD（add 时必填；农历纪念日填对应的公历日期）")
+    date: Optional[str] = Field(None, description="日期，格式：YYYY-MM-DD（add 时必填）。农历纪念日必须填写该农历日期对应的公历日期；无法确定时先向主人确认，不要猜")
     description: Optional[str] = Field(None, description="描述（可选）")
     repeat_rule: Optional[str] = Field(None, description="重复规则（yearly 每年 / monthly 每月 / none 不重复，默认yearly）")
     calendar_type: Optional[str] = Field(None, description="日历类型（solar 公历 / lunar 农历，默认solar）")
@@ -827,10 +980,11 @@ class AnniversaryToolInput(BaseModel):
 
 
 def _anniversary_countdown(item: Anniversary, today: date) -> str:
-    """纪念日倒计时文案。农历需要历法换算，引导到纪念日页面查看。"""
-    if item.calendar_type == "lunar":
-        return "农历日期，倒数请到纪念日页面查看"
+    """纪念日倒计时文案。
 
+    农历纪念日存的是对应公历日期；后端没有农历历法库，无法换算月日，
+    因此仅对「不重复」的农历日期按存储日期计算，其余引导到纪念日页面。
+    """
     d = item.date
     if item.repeat_rule == "none":
         days = (d - today).days
@@ -838,13 +992,16 @@ def _anniversary_countdown(item: Anniversary, today: date) -> str:
             return "就是今天"
         return f"还有{days}天" if days > 0 else f"已过{-days}天"
 
+    if item.calendar_type == "lunar":
+        return "农历纪念日，具体农历日期与倒数请到纪念日页面查看"
+
     if item.repeat_rule == "monthly":
         def month_day(year: int, month: int) -> date:
             last_day = calendar.monthrange(year, month)[1]
             return date(year, month, min(d.day, last_day))
 
         next_date = month_day(today.year, today.month)
-        if next_date <= today:
+        if next_date < today:
             if today.month == 12:
                 next_date = month_day(today.year + 1, 1)
             else:
@@ -903,7 +1060,15 @@ async def anniversary_tool(
             )
             session.add(anniversary)
             await session.commit()
-            return f"✅ 已添加纪念日「{title}」，日期：{date}"
+            lunar_note = (
+                "\n⚠️ 农历纪念日已保存对应公历日期；聊天暂不支持农历倒计时，具体农历日期和倒数请在纪念日页面查看"
+                if (calendar_type == "lunar")
+                else ""
+            )
+            return (
+                f"✅ 已添加纪念日「{anniversary.title}」[{anniversary.id}]，"
+                f"日期：{date}{lunar_note}"
+            )
 
     if action == "list":
         async with async_session_factory() as session:
@@ -926,9 +1091,20 @@ async def anniversary_tool(
                 calendar_label = "农历" if a.calendar_type == "lunar" else ""
                 meta = " ".join(part for part in (calendar_label, repeat) if part)
                 meta_str = f" ({meta})" if meta else ""
+                date_label = (
+                    f"{a.date}（农历纪念日，此为对应公历日期）"
+                    if a.calendar_type == "lunar"
+                    else str(a.date)
+                )
+                desc = ""
+                if a.description:
+                    text = a.description.strip().replace("\n", " ")
+                    if len(text) > 60:
+                        text = text[:60] + "…"
+                    desc = f" — {text}"
                 lines.append(
-                    f"  🎉 [{a.id}] {a.title} - {a.date}{meta_str} "
-                    f"{_anniversary_countdown(a, today)}"
+                    f"  🎉 [{a.id}] {a.title} - {date_label}{meta_str} "
+                    f"{_anniversary_countdown(a, today)} · {_sharing_label(a)}{desc}"
                 )
             return "\n".join(lines)
 
@@ -981,15 +1157,36 @@ async def anniversary_tool(
 
 # ==================== 工作日志 ====================
 
+def _parse_work_log_contents(raw: str) -> list[dict]:
+    """把库里的 content 解析为内容数组，兼容旧版纯文本。"""
+    try:
+        contents = json.loads(raw)
+        if isinstance(contents, list):
+            return [
+                item if isinstance(item, dict) else {"content": str(item)}
+                for item in contents
+            ]
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return [{"content": raw or ""}]
+
+
 class WorkLogToolInput(BaseModel):
-    """工作日志参数。action: add 记录 / list 查询 / summarize 汇总"""
-    action: Literal["add", "list", "summarize"] = Field(description="操作类型")
-    content: Optional[str] = Field(None, description="工作内容描述（add 时必填）")
-    log_date: Optional[str] = Field(None, description="日志日期，格式：YYYY-MM-DD（add 用，默认今天）")
-    start_date: Optional[str] = Field(None, description="开始日期，格式：YYYY-MM-DD（list 用，默认7天前）")
-    end_date: Optional[str] = Field(None, description="结束日期，格式：YYYY-MM-DD（list 用，默认今天）")
-    limit: Optional[int] = Field(None, description="返回条数（list 用，默认20）")
+    """工作日志参数。action: add 记录 / list 查询 / update 修改 / delete 删除 / summarize 汇总"""
+    action: Literal["add", "list", "update", "delete", "summarize"] = Field(description="操作类型")
+    content: Optional[str] = Field(None, description="工作内容描述（add 时新增；update 配合 content_index 修改某一条）")
+    log_date: Optional[str] = Field(None, description="日志日期，格式：YYYY-MM-DD（add 用，默认今天；update 可改日期）")
+    log_id: Optional[int] = Field(None, description="日志ID（update/delete 时必填，可从 list 获取）")
+    content_index: Optional[int] = Field(None, description="日志内某条内容的序号，从 0 开始（update/delete 用；delete 不传则删除整条日志）")
+    summary: Optional[str] = Field(None, description="日志总结（update 用，可选）")
+    tags: Optional[str] = Field(None, description="日志标签（update 用，逗号分隔，可选）")
+    start_date: Optional[str] = Field(None, description="开始日期，格式：YYYY-MM-DD（list 不传则不限；summarize 不传则按 period，单边传参会自动补齐）")
+    end_date: Optional[str] = Field(None, description="结束日期，格式：YYYY-MM-DD（list 不传则不限；summarize 不传则按 period，单边传参会自动补齐）")
+    limit: Optional[int] = Field(None, description="返回条数（list 用，默认50）")
     period: Optional[str] = Field(None, description="总结周期（summarize 用）：week（本周）或 month（本月）")
+    week_offset: Optional[int] = Field(None, description="周偏移（summarize + period=week 用）：0 本周，-1 上周，1 下周")
+    year: Optional[int] = Field(None, description="年份（summarize + period=month 用，默认当前年）")
+    month: Optional[int] = Field(None, description="月份 1-12（summarize + period=month 用，默认当前月）")
 
 
 @tool("work_log_tool", args_schema=WorkLogToolInput)
@@ -998,12 +1195,19 @@ async def work_log_tool(
     action: str,
     content: Optional[str] = None,
     log_date: Optional[str] = None,
+    log_id: Optional[int] = None,
+    content_index: Optional[int] = None,
+    summary: Optional[str] = None,
+    tags: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     limit: Optional[int] = None,
     period: Optional[str] = None,
+    week_offset: Optional[int] = None,
+    year: Optional[int] = None,
+    month: Optional[int] = None,
 ) -> str:
-    """工作日志管理（个人专属）。action 可选值：add（记录，同一天自动合并）/ list（查询）/ summarize（周/月工作总结）。"""
+    """工作日志管理（个人专属）。action 可选值：add（记录，同一天自动合并）/ list（查询，输出日志ID和内容序号）/ update（修改单条内容、总结、标签或日期）/ delete（删除单条内容或整条日志）/ summarize（周/月工作总结）。"""
     account_id = _account_id()
     _check_choice(period, ("week", "month"), "总结周期")
 
@@ -1035,6 +1239,7 @@ async def work_log_tool(
                 })
                 work_log.content = json.dumps(contents, ensure_ascii=False)
                 work_log.updated_at = now
+                new_index = len(contents) - 1
             else:
                 # 创建新的日志
                 contents = [{
@@ -1048,74 +1253,102 @@ async def work_log_tool(
                     group_id=None,
                 )
                 session.add(work_log)
+                new_index = 0
 
             await session.commit()
-            return f"✅ 已记录工作日志「{content[:30]}...」到 {target_date}"
+            await session.refresh(work_log)
+            return (
+                f"✅ 已记录工作日志「{content[:30]}...」到 {target_date}"
+                f"（日志ID {work_log.id}，第 {new_index + 1} 条）"
+            )
 
     if action == "list":
         async with async_session_factory() as session:
-            query = select(WorkLog)
+            query = select(WorkLog).where(WorkLog.created_by == account_id)
 
-            # 个人独占：始终按创建者过滤
-            query = query.where(WorkLog.created_by == account_id)
-
-            # 日期过滤
-            if start_date:
-                start = _parse_date(start_date, "开始日期")
-            else:
-                start = _today_shanghai() - timedelta(days=7)
-
-            if end_date:
-                end = _parse_date(end_date, "结束日期")
-            else:
-                end = _today_shanghai()
-
-            if start > end:
+            start = _parse_date(start_date, "开始日期") if start_date else None
+            end = _parse_date(end_date, "结束日期") if end_date else None
+            if start is not None and end is not None and start > end:
                 raise ValueError("开始日期不能晚于结束日期")
+            if start is not None:
+                query = query.where(WorkLog.log_date >= start)
+            if end is not None:
+                query = query.where(WorkLog.log_date <= end)
 
-            query = query.where(WorkLog.log_date >= start, WorkLog.log_date <= end)
             query = query.order_by(WorkLog.log_date.desc()).limit(
-                _normalize_limit(limit, 20)
+                _normalize_limit(limit, 50)
             )
-
             result = await session.execute(query)
             logs = result.scalars().all()
 
             if not logs:
                 return "📋 暂无工作日志"
 
-            lines = [f"📋 工作日志 ({start} ~ {end})："]
+            lines = [f"📋 工作日志（最近 {len(logs)} 条）："]
             for log in logs:
-                date_str = log.log_date.strftime("%m-%d")
                 try:
                     contents = json.loads(log.content)
-                    content_count = len(contents)
-                    first_content = contents[0]["content"][:30] if contents else ""
+                    if not isinstance(contents, list):
+                        contents = [{"content": str(contents)}]
                 except (json.JSONDecodeError, TypeError):
-                    content_count = 1
-                    first_content = log.content[:30]
-                lines.append(f"  • [{date_str}] {content_count}条记录 - {first_content}...")
+                    contents = [{"content": log.content}]
+                lines.append(f"  [{log.id}] {log.log_date}（{len(contents)}条）")
+                for idx, item in enumerate(contents):
+                    text = (
+                        item.get("content", "")
+                        if isinstance(item, dict)
+                        else str(item)
+                    ).replace("\n", " ")
+                    if len(text) > 100:
+                        text = text[:100] + "…"
+                    lines.append(f"    #{idx} {text}")
+                if log.summary:
+                    lines.append(f"    总结：{log.summary}")
+                if log.tags:
+                    lines.append(f"    标签：{log.tags}")
             return "\n".join(lines)
 
     if action == "summarize":
-        summary_period = period if period is not None else "week"
+        if period is not None:
+            summary_period = period
+        elif year is not None or month is not None:
+            summary_period = "month"
+        else:
+            summary_period = "week"
         async with async_session_factory() as session:
             today = _today_shanghai()
 
-            if summary_period == "week":
-                # 本周（周一到周日）
+            if start_date or end_date:
+                # 任意区间优先：只传一端时自动补齐
+                end = _parse_date(end_date, "结束日期") if end_date else today
+                start = (
+                    _parse_date(start_date, "开始日期")
+                    if start_date
+                    else end - timedelta(days=6)
+                )
+                if start > end:
+                    raise ValueError("开始日期不能晚于结束日期")
+                period_name = f"{start} ~ {end}"
+            elif summary_period == "week":
+                # 本周（周一到周日，可用 week_offset 偏移）
                 weekday = today.weekday()
-                start = today - timedelta(days=weekday)
+                start = today - timedelta(days=weekday) + timedelta(weeks=week_offset or 0)
                 end = start + timedelta(days=6)
-                period_name = "本周"
+                period_name = "本周" if not week_offset else f"周偏移 {week_offset:+d}"
             else:
-                # 本月
-                start = today.replace(day=1)
-                if today.month == 12:
-                    end = date(today.year + 1, 1, 1) - timedelta(days=1)
+                # 本月（可用 year/month 指定历史月份）
+                target_year = year or today.year
+                target_month = month or today.month
+                if target_year < 2000 or target_year > 2100:
+                    raise ValueError("年份必须在 2000-2100 之间")
+                if target_month < 1 or target_month > 12:
+                    raise ValueError("月份必须在 1-12 之间")
+                start = date(target_year, target_month, 1)
+                if target_month == 12:
+                    end = date(target_year + 1, 1, 1) - timedelta(days=1)
                 else:
-                    end = date(today.year, today.month + 1, 1) - timedelta(days=1)
-                period_name = "本月"
+                    end = date(target_year, target_month + 1, 1) - timedelta(days=1)
+                period_name = f"{target_year}年{target_month}月"
 
             query = select(WorkLog).where(
                 WorkLog.created_by == account_id,
@@ -1133,7 +1366,7 @@ async def work_log_tool(
             logs_by_date = {}
             total_items = 0
             for log in logs:
-                date_str = log.log_date.strftime("%m月%d日")
+                date_str = f"{log.log_date.strftime('%m月%d日')}（#{log.id}）"
                 if date_str not in logs_by_date:
                     logs_by_date[date_str] = []
                 try:
@@ -1155,21 +1388,105 @@ async def work_log_tool(
             lines.append(f"共记录 {total_items} 条工作内容，分布在 {len(logs)} 天")
             return "\n".join(lines)
 
-    return f"❌ 未知操作: {action}，可选: add/list/summarize"
+    if action == "update":
+        if log_id is None:
+            return "❌ update 操作需要 log_id 参数（可从 list 获取）"
+        if (
+            content_index is None
+            and content is None
+            and summary is None
+            and tags is None
+            and log_date is None
+        ):
+            return "❌ 请提供要修改的内容：content_index + content，或 summary/tags/log_date"
+        if content is not None and content_index is None:
+            return "❌ 修改单条内容需要同时提供 content_index；追加内容请使用 add"
+
+        async with async_session_factory() as session:
+            work_log = await session.get(WorkLog, log_id)
+            if not work_log:
+                return f"❌ 未找到工作日志 ID: {log_id}"
+            # 工作日志是个人独占数据，管理员也不能代改
+            if work_log.created_by != account_id:
+                return "❌ 无权修改此工作日志"
+
+            if content_index is not None:
+                if content is None:
+                    return "❌ 修改单条内容需要同时提供 content"
+                contents = _parse_work_log_contents(work_log.content)
+                if content_index < 0 or content_index >= len(contents):
+                    return f"❌ 内容序号超出范围（0 ~ {len(contents) - 1}）"
+                contents[content_index]["content"] = content
+                work_log.content = json.dumps(contents, ensure_ascii=False)
+
+            if summary is not None:
+                work_log.summary = summary
+            if tags is not None:
+                work_log.tags = tags
+            if log_date is not None:
+                new_date = _parse_date(log_date, "日志日期")
+                existing = await session.execute(
+                    select(WorkLog).where(
+                        WorkLog.created_by == account_id,
+                        WorkLog.log_date == new_date,
+                        WorkLog.id != log_id,
+                    )
+                )
+                if existing.scalar_one_or_none():
+                    return f"❌ 日期 {new_date} 已有工作日志，请先合并或删除那一条"
+                work_log.log_date = new_date
+
+            work_log.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            return f"✅ 已更新工作日志 [{work_log.id}]（{work_log.log_date}）"
+
+    if action == "delete":
+        if log_id is None:
+            return "❌ delete 操作需要 log_id 参数（可从 list 获取）"
+
+        async with async_session_factory() as session:
+            work_log = await session.get(WorkLog, log_id)
+            if not work_log:
+                return f"❌ 未找到工作日志 ID: {log_id}"
+            if work_log.created_by != account_id:
+                return "❌ 无权删除此工作日志"
+
+            if content_index is None:
+                await session.delete(work_log)
+                await session.commit()
+                return f"🗑️ 已删除工作日志 [{log_id}]"
+
+            contents = _parse_work_log_contents(work_log.content)
+            if content_index < 0 or content_index >= len(contents):
+                return f"❌ 内容序号超出范围（0 ~ {len(contents) - 1}）"
+            contents.pop(content_index)
+
+            if not contents:
+                await session.delete(work_log)
+                await session.commit()
+                return f"🗑️ 已删除工作日志 [{log_id}] 的最后一条内容，整条日志已删除"
+
+            work_log.content = json.dumps(contents, ensure_ascii=False)
+            work_log.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            return f"🗑️ 已删除工作日志 [{log_id}] 的第 {content_index + 1} 条内容"
+
+    return f"❌ 未知操作: {action}，可选: add/list/update/delete/summarize"
 
 
 # ==================== 工作任务 ====================
 
 class TaskToolInput(BaseModel):
-    """工作任务参数。action: create 创建 / list 查询 / update 编辑 / delete 删除 / archive 归档 / restore 恢复"""
-    action: Literal["create", "list", "update", "delete", "archive", "restore"] = Field(description="操作类型")
-    task_id: Optional[int] = Field(None, description="任务ID（update/delete/archive/restore 时必填）")
+    """工作任务参数。action: create 创建 / list 查询 / get 详情 / update 编辑 / delete 删除 / archive 归档 / restore 恢复"""
+    action: Literal["create", "list", "get", "update", "delete", "archive", "restore"] = Field(description="操作类型")
+    task_id: Optional[int] = Field(None, description="任务ID（get/update/delete/archive/restore 时必填）")
     content: Optional[str] = Field(None, description="任务内容描述（create 时必填）")
-    start_date: Optional[str] = Field(None, description="开始日期，格式：YYYY-MM-DD（create 用，默认今天）")
+    start_date: Optional[str] = Field(None, description="开始日期，格式：YYYY-MM-DD（create/update 用，create 默认今天）")
     end_date: Optional[str] = Field(None, description="结束日期，格式：YYYY-MM-DD（可选，update 时传空字符串可清除）")
     priority: Optional[str] = Field(None, description="优先级（low/medium/high，默认medium）")
     progress: Optional[int] = Field(None, description="进度 0-100（默认0）")
     archived: Optional[bool] = Field(None, description="是否查询已归档任务（list 用，默认False仅显示进行中）")
+    limit: Optional[int] = Field(None, description="返回条数（list 用，默认200，最多500）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
     shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
 
@@ -1185,10 +1502,11 @@ async def task_tool(
     priority: Optional[str] = None,
     progress: Optional[int] = None,
     archived: Optional[bool] = None,
+    limit: Optional[int] = None,
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """工作任务管理，跟踪工作项的起止时间和进度。action 可选值：create（创建）/ list（查询）/ update（编辑）/ delete（删除）/ archive（归档）/ restore（恢复）。"""
+    """工作任务管理，跟踪工作项的起止时间和进度。action 可选值：create（创建）/ list（查询）/ get（查看详情）/ update（编辑）/ delete（删除）/ archive（归档）/ restore（恢复）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_choice(priority, PRIORITIES, "优先级")
@@ -1237,7 +1555,9 @@ async def task_tool(
                 (Task.priority == "low", 3),
                 else_=4,
             )
-            query = query.order_by(priority_order, Task.start_date.desc())
+            query = query.order_by(priority_order, Task.start_date.desc()).limit(
+                _normalize_limit(limit, 200, 500)
+            )
             result = await session.execute(query)
             tasks = result.scalars().all()
 
@@ -1251,7 +1571,42 @@ async def task_tool(
                 start = t.start_date.strftime("%m-%d") if t.start_date else "?"
                 end = f"~{t.end_date.strftime('%m-%d')}" if t.end_date else ""
                 prog_bar = "█" * (t.progress // 10) + "░" * (10 - t.progress // 10)
-                lines.append(f"  {p_emoji} [{t.id}] {t.content} | {start}{end} | {prog_bar} {t.progress}%")
+                lines.append(
+                    f"  {p_emoji} [{t.id}] {t.content} | {start}{end} | "
+                    f"{prog_bar} {t.progress}% | {_sharing_label(t)}"
+                )
+            return "\n".join(lines)
+
+    if action == "get":
+        if task_id is None:
+            return "❌ get 操作需要 task_id 参数"
+        async with async_session_factory() as session:
+            task = await session.get(Task, task_id)
+            if not task:
+                return f"❌ 未找到工作任务 ID: {task_id}"
+            if not _can_act(task, account_id, group_id):
+                return "❌ 无权查看此工作任务"
+
+            if task.scope == "personal":
+                share_label = "仅自己可见"
+            elif task.shared_with:
+                share_label = f"指定共享给 {', '.join(shared_with_from_json(task.shared_with))}"
+            else:
+                share_label = "家庭组共享" if task.group_id else "共享"
+            created = _to_shanghai(task.created_at)
+            updated = _to_shanghai(task.updated_at)
+            lines = [
+                f"📋 工作任务 [{task.id}] {task.content}",
+                f"状态：{'已归档' if task.archived else '进行中'}",
+                f"优先级：{task.priority} · 进度：{task.progress}%",
+                f"开始日期：{task.start_date}",
+                f"结束日期：{task.end_date or '未设置'}",
+                f"共享范围：{share_label}",
+                f"创建者ID：{task.created_by}",
+                f"创建时间：{created.strftime('%Y-%m-%d %H:%M') if created else '未知'}",
+            ]
+            if updated:
+                lines.append(f"更新时间：{updated.strftime('%Y-%m-%d %H:%M')}")
             return "\n".join(lines)
 
     if action == "update":
@@ -1266,7 +1621,10 @@ async def task_tool(
                 return "❌ 无权编辑此工作任务"
 
             if content is not None:
-                task.content = content
+                cleaned_content = content.strip()
+                if not cleaned_content:
+                    return "❌ 任务内容不能为空"
+                task.content = cleaned_content
             if start_date is not None:
                 task.start_date = _parse_date(start_date, "开始日期")
             if end_date and end_date.strip():
@@ -1335,14 +1693,22 @@ async def task_tool(
             await session.commit()
             return f"🔄 已恢复工作任务「{task.content[:30]}」"
 
-    return f"❌ 未知操作: {action}，可选: create/list/update/delete/archive/restore"
+    return f"❌ 未知操作: {action}，可选: create/list/get/update/delete/archive/restore"
 
 
 # ==================== 租房水电 ====================
 
 class RentalToolInput(BaseModel):
-    """租房水电参数。action: add_reading 添加抄表 / list_readings 查询 / summary 月度汇总 / update_reading 修改 / delete_reading 删除"""
-    action: Literal["add_reading", "list_readings", "summary", "update_reading", "delete_reading"] = Field(description="操作类型")
+    """租房水电参数。action: add_reading 添加抄表 / list_readings 查询 / summary 月度汇总 / update_reading 修改 / delete_reading 删除 / get_config 查看单价 / update_config 修改单价"""
+    action: Literal[
+        "add_reading",
+        "list_readings",
+        "summary",
+        "update_reading",
+        "delete_reading",
+        "get_config",
+        "update_config",
+    ] = Field(description="操作类型")
     reading_id: Optional[int] = Field(None, description="抄表记录ID（update_reading/delete_reading 时必填）")
     reading_date: Optional[str] = Field(None, description="抄表日期，格式：YYYY-MM-DD（add_reading 时必填）")
     electricity_reading: Optional[float] = Field(None, description="电表读数（度，add_reading 时必填）")
@@ -1353,6 +1719,9 @@ class RentalToolInput(BaseModel):
     end_date: Optional[str] = Field(None, description="结束日期，格式：YYYY-MM-DD（list_readings 用，默认今天）")
     limit: Optional[int] = Field(None, description="返回条数（list_readings 用，默认30）")
     year: Optional[int] = Field(None, description="年份（summary 用，默认当前年）")
+    electricity_price: Optional[float] = Field(None, description="电费单价（元/度，update_config 用，仅管理员）")
+    cold_water_price: Optional[float] = Field(None, description="凉水单价（元/吨，update_config 用，仅管理员）")
+    hot_water_price: Optional[float] = Field(None, description="热水单价（元/吨，update_config 用，仅管理员）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
     shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
 
@@ -1371,10 +1740,13 @@ async def rental_tool(
     end_date: Optional[str] = None,
     limit: Optional[int] = None,
     year: Optional[int] = None,
+    electricity_price: Optional[float] = None,
+    cold_water_price: Optional[float] = None,
+    hot_water_price: Optional[float] = None,
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """租房水电管理（抄表记录与月度费用汇总）。action 可选值：add_reading（添加抄表）/ list_readings（查询抄表）/ summary（月度汇总）/ update_reading（修改）/ delete_reading（删除）。"""
+    """租房水电管理（抄表记录、月度费用汇总与单价配置）。action 可选值：add_reading（添加抄表）/ list_readings（查询抄表）/ summary（月度汇总）/ update_reading（修改）/ delete_reading（删除）/ get_config（查看单价）/ update_config（修改单价，仅管理员）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_scope(scope)
@@ -1410,8 +1782,9 @@ async def rental_tool(
             )
             session.add(reading)
             await session.commit()
+            await session.refresh(reading)
             return (
-                f"✅ 已记录 {reading_date} 抄表数据：\n"
+                f"✅ 已记录 {reading_date} 抄表数据 [{reading.id}]：\n"
                 f"  电表: {electricity_reading} 度\n"
                 f"  凉水: {cold_water_reading} 吨\n"
                 f"  热水: {hot_water_reading} 吨"
@@ -1451,9 +1824,10 @@ async def rental_tool(
             lines = [f"🔌💧 抄表记录 ({start} ~ {end})："]
             for r in readings:
                 date_str = r.reading_date.strftime("%m-%d")
+                note = f" — {r.notes}" if r.notes else ""
                 lines.append(
-                    f"  • [{date_str}] 电:{r.electricity_reading}度 "
-                    f"凉水:{r.cold_water_reading}吨 热水:{r.hot_water_reading}吨"
+                    f"  • [{r.id}] {date_str} 电:{r.electricity_reading}度 "
+                    f"凉水:{r.cold_water_reading}吨 热水:{r.hot_water_reading}吨{note}"
                 )
             return "\n".join(lines)
 
@@ -1536,6 +1910,11 @@ async def rental_tool(
                 f"热水 {statistics['avg_hot_water_usage']}吨 "
                 f"¥{statistics['avg_total_cost']:.1f}"
             )
+            lines.append(
+                f"💡 单价：电 {prices['electricity_price']} 元/度 · "
+                f"凉水 {prices['cold_water_price']} 元/吨 · "
+                f"热水 {prices['hot_water_price']} 元/吨"
+            )
 
             if estimated_month:
                 lines.append(f"")
@@ -1598,7 +1977,51 @@ async def rental_tool(
             await session.commit()
             return f"✅ 已删除 {date_str} 的抄表记录"
 
-    return f"❌ 未知操作: {action}，可选: add_reading/list_readings/summary/update_reading/delete_reading"
+    if action == "get_config":
+        from ..config import get_settings
+
+        settings = get_settings()
+        return (
+            "💡 当前水电单价：\n"
+            f"  电：{settings.ELECTRICITY_PRICE} 元/度\n"
+            f"  凉水：{settings.COLD_WATER_PRICE} 元/吨\n"
+            f"  热水：{settings.HOT_WATER_PRICE} 元/吨"
+        )
+
+    if action == "update_config":
+        if not current_is_admin.get():
+            return "❌ 仅管理员可修改水电单价配置"
+        if (
+            electricity_price is None
+            and cold_water_price is None
+            and hot_water_price is None
+        ):
+            return "❌ 请提供 electricity_price / cold_water_price / hot_water_price 至少一项"
+        for label, value in (
+            ("电价", electricity_price),
+            ("凉水价", cold_water_price),
+            ("热水价", hot_water_price),
+        ):
+            if value is not None and value < 0:
+                raise ValueError(f"{label}不能为负数")
+
+        from ..config import get_settings
+
+        settings = get_settings()
+        if electricity_price is not None:
+            settings.ELECTRICITY_PRICE = electricity_price
+        if cold_water_price is not None:
+            settings.COLD_WATER_PRICE = cold_water_price
+        if hot_water_price is not None:
+            settings.HOT_WATER_PRICE = hot_water_price
+        return (
+            "✅ 已更新水电单价（仅当前进程生效，重启后恢复 .env 配置）：\n"
+            f"  电：{settings.ELECTRICITY_PRICE} 元/度\n"
+            f"  凉水：{settings.COLD_WATER_PRICE} 元/吨\n"
+            f"  热水：{settings.HOT_WATER_PRICE} 元/吨"
+        )
+
+    return f"❌ 未知操作: {action}，可选: add_reading/list_readings/summary/update_reading/delete_reading/get_config/update_config"
 
 
 # ==================== 购物清单 ====================
@@ -1610,7 +2033,8 @@ class ShoppingToolInput(BaseModel):
     name: Optional[str] = Field(None, description="物品名称（add 时必填）")
     notes: Optional[str] = Field(None, description="备注（可选；数量/规格也写这里，如'3个'、'500g'）")
     category: Optional[str] = Field(None, description="分类（online: 网购, offline: 线下，默认offline）")
-    purchased: Optional[bool] = Field(None, description="是否查询已购买的项目（list 用，默认False显示未购买）")
+    purchased: Optional[bool] = Field(None, description="购买状态：list 时筛选已购买/未购买；update 时可直接设置为 true/false")
+    show_all: Optional[bool] = Field(None, description="list 时是否同时返回已购买和未购买的项目（默认False）")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
     shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
 
@@ -1624,6 +2048,7 @@ async def shopping_tool(
     notes: Optional[str] = None,
     category: Optional[str] = None,
     purchased: Optional[bool] = None,
+    show_all: Optional[bool] = None,
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
@@ -1664,20 +2089,29 @@ async def shopping_tool(
             if category:
                 query = query.where(ShoppingItem.category == category)
 
-            query = query.where(ShoppingItem.purchased == show_purchased)
+            if not show_all:
+                query = query.where(ShoppingItem.purchased == show_purchased)
             query = query.order_by(ShoppingItem.created_at.desc())
             result = await session.execute(query)
             items = result.scalars().all()
 
             if not items:
+                if show_all:
+                    return "🛍️ 购物清单为空"
                 return "🛍️ 购物清单为空" if not show_purchased else "✅ 暂无已购买项目"
 
-            label = "🛍️ 购物清单" if not show_purchased else "✅ 已购买"
+            if show_all:
+                label = "🛍️ 购物清单（全部）"
+            elif show_purchased:
+                label = "✅ 已购买"
+            else:
+                label = "🛍️ 购物清单"
             lines = [f"{label}："]
             for item in items:
                 cat = "🛒" if item.category == "online" else "🏪"
                 note = f" — {item.notes}" if item.notes else ""
-                lines.append(f"  {cat} [{item.id}] {item.name}{note}")
+                status = "✅" if item.purchased else ""
+                lines.append(f"  {cat} {status} [{item.id}] {item.name}{note}")
             return "\n".join(lines)
 
     if action == "update":
@@ -1697,6 +2131,8 @@ async def shopping_tool(
                 item.notes = notes
             if category is not None:
                 item.category = category
+            if purchased is not None:
+                item.purchased = purchased
             await _apply_sharing_update(
                 session, item, scope, shared_with, group_id, account_id
             )
@@ -1754,7 +2190,7 @@ class OrderItemArg(BaseModel):
 
 
 class MenuToolInput(BaseModel):
-    """家庭小馆（点菜）参数。action: add_dish 添加菜品 / list_dishes 菜单库 / update_dish 修改菜品 / delete_dish 删除菜品 / create_order 点菜生成菜单 / list_orders 菜单记录 / get_order 菜单详情 / add_order_items 加菜 / update_order_item 改菜 / remove_order_item 去菜 / update_order 改菜单 / generate_shopping_list 生成购物清单"""
+    """家庭小馆（点菜）参数。action: add_dish 添加菜品 / list_dishes 菜单库 / update_dish 修改菜品 / delete_dish 删除菜品 / create_order 点菜生成菜单 / list_orders 菜单记录 / get_order 菜单详情 / delete_order 删除菜单 / add_order_items 加菜 / update_order_item 改菜 / remove_order_item 去菜 / update_order 改菜单 / generate_shopping_list 生成购物清单"""
     action: Literal[
         "add_dish",
         "list_dishes",
@@ -1763,6 +2199,7 @@ class MenuToolInput(BaseModel):
         "create_order",
         "list_orders",
         "get_order",
+        "delete_order",
         "add_order_items",
         "update_order_item",
         "remove_order_item",
@@ -1770,11 +2207,12 @@ class MenuToolInput(BaseModel):
         "generate_shopping_list",
     ] = Field(description="操作类型")
     dish_id: Optional[int] = Field(None, description="菜品ID（update_dish/delete_dish 时必填）")
-    order_id: Optional[int] = Field(None, description="菜单ID（get_order/add_order_items/update_order_item/remove_order_item/update_order/generate_shopping_list 时必填）")
+    order_id: Optional[int] = Field(None, description="菜单ID（get_order/delete_order/add_order_items/update_order_item/remove_order_item/update_order/generate_shopping_list 时必填）")
     item_id: Optional[int] = Field(None, description="菜单中某道菜的ID（update_order_item/remove_order_item 时必填，可从 get_order 获取）")
     quantity: Optional[int] = Field(None, description="数量（update_order_item 用，1-99）")
     name: Optional[str] = Field(None, description="菜名（add_dish 时必填；update_dish 时可选）")
     category: Optional[str] = Field(None, description="分类（meat 荤菜 / veg 素菜 / soup 汤羹 / cold 凉菜 / staple 主食 / dessert 甜点 / drink 饮品 / other 其他）")
+    keyword: Optional[str] = Field(None, description="搜索关键词，匹配菜名/介绍/标签（list_dishes 用，可选）")
     description: Optional[str] = Field(None, description="菜品介绍（可选）")
     image_url: Optional[str] = Field(None, description="菜品图片地址（可选，通常由前端上传）")
     ingredients: Optional[str] = Field(None, description="食材/材料，格式：名称:数量，多项用逗号分隔，如：番茄:3个,鸡蛋:4个（可选）")
@@ -1811,7 +2249,7 @@ def _format_order_lines(
     """把菜单项格式化为多行文本"""
     lines: list[str] = []
     for item in items:
-        line = f"  • {item.dish_name} ×{item.quantity}"
+        line = f"  • [{item.id}] {item.dish_name} ×{item.quantity}"
         if item.notes:
             line += f"（{item.notes}）"
         if names and item.created_by in names:
@@ -1844,6 +2282,7 @@ async def menu_tool(
     quantity: Optional[int] = None,
     name: Optional[str] = None,
     category: Optional[str] = None,
+    keyword: Optional[str] = None,
     description: Optional[str] = None,
     image_url: Optional[str] = None,
     ingredients: Optional[str] = None,
@@ -1862,6 +2301,7 @@ async def menu_tool(
     create_order（点菜并生成菜单，需 items；如用户说“点个番茄炒蛋和米饭”）
     list_orders（查看最近生成的菜单）
     get_order（查看某个菜单的详情，需 order_id）
+    delete_order（删除整张菜单，需 order_id；仅创建者或管理员）
     add_order_items（往菜单里继续加菜，需 order_id + items）
     update_order_item（改某道菜的数量/口味备注，需 order_id + item_id）
     remove_order_item（从菜单里去掉某道菜，需 order_id + item_id）
@@ -1930,6 +2370,13 @@ async def menu_tool(
                 query = query.where(Dish.category == category)
             if available is not None:
                 query = query.where(Dish.available == available)
+            if keyword and keyword.strip():
+                pattern = f"%{keyword.strip()}%"
+                query = query.where(or_(
+                    Dish.name.like(pattern),
+                    Dish.description.like(pattern),
+                    Dish.tags.like(pattern),
+                ))
             result = await session.execute(query.order_by(Dish.created_at.desc()).limit(200))
             dishes = menu_service.sort_dishes(list(result.scalars().all()))
 
@@ -1945,6 +2392,11 @@ async def menu_tool(
                 line = f"  [{dish.id}] {dish.name}"
                 if not dish.available:
                     line += "（已下架）"
+                if dish.description:
+                    text = dish.description.strip().replace("\n", " ")
+                    if len(text) > 60:
+                        text = text[:60] + "…"
+                    line += f" — {text}"
                 brief = _ingredients_brief(dish.ingredients)
                 if brief:
                     line += f" · 材料：{brief}"
@@ -2108,6 +2560,24 @@ async def menu_tool(
             else:
                 lines.extend(_format_order_lines(order_items, names))
             return "\n".join(lines)
+
+    if action == "delete_order":
+        if order_id is None:
+            return "❌ delete_order 操作需要 order_id 参数"
+        async with async_session_factory() as session:
+            order = await session.get(DishOrder, order_id)
+            if not order:
+                return f"❌ 未找到菜单 ID: {order_id}"
+            if not _can_modify(order, account_id):
+                return "❌ 无权删除此菜单"
+
+            title = order.title
+            await session.execute(
+                delete(DishOrderItem).where(DishOrderItem.order_id == order_id)
+            )
+            await session.delete(order)
+            await session.commit()
+            return f"🗑️ 已删除菜单「{title}」[{order_id}]"
 
     if action == "add_order_items":
         if order_id is None:
@@ -2297,20 +2767,21 @@ async def menu_tool(
     return (
         "❌ 未知操作: "
         f"{action}，可选: add_dish/list_dishes/update_dish/delete_dish/"
-        "create_order/list_orders/get_order/add_order_items/update_order_item/"
+        "create_order/list_orders/get_order/delete_order/add_order_items/update_order_item/"
         "remove_order_item/update_order/generate_shopping_list"
     )
 
 # ==================== 长期记忆 ====================
 
 class MemoryToolInput(BaseModel):
-    """长期记忆参数。action: save 保存 / recall 检索 / update 修改 / delete 删除"""
+    """长期记忆参数。action: save 保存 / recall 检索或列出 / update 修改 / delete 删除"""
     action: Literal["save", "recall", "update", "delete"] = Field(description="操作类型")
     content: Optional[str] = Field(None, description="记忆内容，一条简洁的事实，如'主人喜欢喝美式咖啡'（save/update 时使用）")
-    category: Optional[str] = Field(None, description="类型（save/update 用）：user_fact 用户偏好/事实, important_date 重要日期, decision 决定, habit 习惯")
+    category: Optional[str] = Field(None, description="类型：user_fact 用户偏好/事实, important_date 重要日期, decision 决定, habit 习惯（save/update 时写入；recall 时作为筛选条件）")
     keywords: Optional[str] = Field(None, description="关键词，逗号分隔，用于后续检索，如'咖啡,偏好,饮品'（save/update 用）")
-    query: Optional[str] = Field(None, description="搜索关键词（recall 时必填）")
+    query: Optional[str] = Field(None, description="搜索关键词（recall 用，可选；为空时列出最近的记忆）")
     memory_id: Optional[int] = Field(None, description="记忆ID（update/delete 时必填，可从 recall 获取）")
+    scope: Optional[str] = Field(None, description="长期记忆目前只能家庭组共享；传 personal 会被拒绝，避免主人误以为可以单独保密")
 
 
 @tool("memory_tool", args_schema=MemoryToolInput)
@@ -2322,15 +2793,19 @@ async def memory_tool(
     keywords: Optional[str] = None,
     query: Optional[str] = None,
     memory_id: Optional[int] = None,
+    scope: Optional[str] = None,
 ) -> str:
-    """长期记忆管理，记住用户提到的重要信息。action 可选值：save（保存）/ recall（检索相关记忆）/ update（修改）/ delete（删除）。"""
+    """长期记忆管理，记住用户提到的重要信息。记忆对家庭组可见，目前不支持仅自己可见。action 可选值：save（保存）/ recall（检索；不带 query 时列出最近记忆）/ update（修改）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_choice(category, MEMORY_CATEGORIES, "记忆类型")
+    _check_choice(scope, ("personal", "shared"), "记忆共享范围")
+    if scope == "personal":
+        return "❌ 长期记忆只能对家庭组共享，无法单独保密；请不要保存需要保密的内容"
 
     if action == "save":
-        if not content:
-            return "❌ save 操作需要 content 参数"
+        if not content or not content.strip():
+            return "❌ save 操作需要非空的 content 参数"
         async with async_session_factory() as session:
             account_id_int = int(account_id) if account_id.isdigit() else None
             if account_id_int is None:
@@ -2348,8 +2823,7 @@ async def memory_tool(
             return f"🧠 已记住：「{content}」"
 
     if action == "recall":
-        if not query:
-            return "❌ recall 操作需要 query 参数"
+        query_text = (query or "").strip()
         async with async_session_factory() as session:
             stmt = select(Memory)
 
@@ -2363,31 +2837,43 @@ async def memory_tool(
                 ))
             elif account_id_int is not None:
                 stmt = stmt.where(Memory.account_id == account_id_int)
+            if category is not None:
+                stmt = stmt.where(Memory.category == category)
 
             stmt = stmt.order_by(Memory.created_at.desc()).limit(200)
             result = await session.execute(stmt)
             memories = result.scalars().all()
 
             if not memories:
-                return "🔍 未找到相关记忆"
+                return "🔍 还没有保存过记忆"
 
-            # 按与查询的相关性排序（字符 n-gram 重叠度），稳定排序保证同分按时间新→旧
-            scored = [
-                (score_memory_relevance(query, m.content or "", m.keywords), m)
-                for m in memories
-            ]
-            scored.sort(key=lambda pair: pair[0], reverse=True)
-            top_memories = [m for s, m in scored[:10] if s > 0]
-
-            if not top_memories:
-                return "🔍 未找到相关记忆"
+            note = ""
+            if query_text:
+                scored = [
+                    (score_memory_relevance(query_text, m.content or "", m.keywords), m)
+                    for m in memories
+                ]
+                scored.sort(key=lambda pair: pair[0], reverse=True)
+                top_memories = [
+                    m for s, m in scored[:MAX_MEMORY_CONTEXT]
+                    if s >= MIN_RELEVANCE_SCORE
+                ]
+                if not top_memories:
+                    # 与 graph 自动注入一致：无相关命中时退回最近几条
+                    top_memories = memories[:FALLBACK_MEMORY_COUNT]
+                    note = f"（没有高相关记忆，以下是最新的 {len(top_memories)} 条）\n"
+            else:
+                top_memories = memories[:MAX_MEMORY_CONTEXT]
+                note = f"（最近的 {len(top_memories)} 条记忆；可传 query 做相关性检索）\n"
 
             # 更新 last_used_at
             for m in top_memories:
                 m.last_used_at = datetime.now(timezone.utc)
             await session.commit()
 
-            lines = ["🧠 相关记忆："]
+            lines = ["🧠 相关记忆：" if query_text else "🧠 记忆列表："]
+            if note:
+                lines[0] += note.rstrip()
             category_labels = {
                 "user_fact": "📌", "important_date": "📅",
                 "decision": "📌", "habit": "🔄",
@@ -2408,7 +2894,7 @@ async def memory_tool(
                 return f"❌ 未找到记忆 ID: {memory_id}"
 
             account_id_int = int(account_id) if account_id.isdigit() else None
-            if memory.account_id != account_id_int:
+            if memory.account_id != account_id_int and not current_is_admin.get():
                 return "❌ 无权修改此记忆"
 
             if content is not None:
@@ -2429,7 +2915,7 @@ async def memory_tool(
                 return f"❌ 未找到记忆 ID: {memory_id}"
 
             account_id_int = int(account_id) if account_id.isdigit() else None
-            if memory.account_id != account_id_int:
+            if memory.account_id != account_id_int and not current_is_admin.get():
                 return "❌ 无权删除此记忆"
 
             content = memory.content
@@ -2489,6 +2975,7 @@ def get_all_tools():
         shopping_tool,
         menu_tool,
         memory_tool,
+        file_tool,
         get_current_time,
         calculate,
     ]

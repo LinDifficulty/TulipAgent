@@ -67,6 +67,80 @@ def can_modify_item(item, account_id: str, is_admin: bool) -> bool:
     return item.created_by == str(account_id) or is_admin
 
 
+def apply_router_sharing_update(
+    item,
+    *,
+    scope: Optional[str],
+    shared_with: Optional[list[str]],
+    group_id: Optional[int],
+    fields_set: set[str],
+) -> None:
+    """在 router 的 PUT 接口中原子更新 scope / shared_with / group_id。
+
+    与 agent 工具的 `_apply_sharing_update` 保持同一套不变量：
+    - personal：清空 shared_with 和 group_id
+    - shared + 指定成员：只设置 shared_with，group_id 置空
+    - shared 且未指定成员：清空 shared_with，挂到当前家庭组
+
+    只处理请求里显式出现的字段；未出现的字段保持原值。
+    `group_id` 应是当前账号的家庭组 ID。
+    """
+    if "scope" not in fields_set and "shared_with" not in fields_set:
+        return
+
+    effective_scope = (
+        scope
+        if "scope" in fields_set and scope is not None
+        else (
+            "shared"
+            if "shared_with" in fields_set and shared_with
+            else (item.scope or "shared")
+        )
+    )
+    if effective_scope not in ("personal", "shared"):
+        raise ValueError("可见范围必须为 personal / shared")
+
+    if "shared_with" in fields_set:
+        effective_shared = (
+            shared_with_to_json(shared_with)
+            if effective_scope == "shared" and shared_with
+            else None
+        )
+    else:
+        effective_shared = item.shared_with if effective_scope == "shared" else None
+
+    if effective_scope == "personal":
+        item.scope = "personal"
+        item.shared_with = None
+        item.group_id = None
+    elif effective_shared:
+        item.scope = "shared"
+        item.shared_with = effective_shared
+        item.group_id = None
+    else:
+        item.scope = "shared"
+        item.shared_with = None
+        item.group_id = group_id
+
+
+async def creator_group_id(
+    session,
+    created_by: str,
+    current_account_id: str,
+    current_group_id: Optional[int],
+) -> Optional[int]:
+    """组内共享时取创建者当前所在组，避免管理员代改时错迁到管理员自己的组。"""
+    if created_by == str(current_account_id):
+        return current_group_id
+    from .models.account import Account
+
+    try:
+        account = await session.get(Account, int(created_by))
+    except (TypeError, ValueError):
+        return None
+    return account.group_id if account else None
+
+
 def build_group_only_filter(model, group_id: Optional[int]):
     """
     构建「只按家庭组共享」数据的列表过滤条件（菜单库菜品就是这种模型）。

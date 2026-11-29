@@ -18,8 +18,15 @@
 ### 💬 智能对话
 - 自然语言交互
 - 自动调用相关工具
+- 流式输出：先显示灰色思考过程/工具调用，答案开始后自动收起
 - 多轮对话支持
 - 上下文记忆
+
+### 📎 文件编辑
+- 聊天里收到文件后，可以直接让助理读取、修改或新建文件
+- 支持文本/代码/Markdown/CSV/JSON、Word(.docx)、Excel(.xlsx)、PPT(.pptx)
+- 修改结果另存为新文件并给出下载链接，不覆盖原上传文件
+- PDF 正文编辑和图片编辑暂不支持
 
 ## 🛠️ 技术栈
 
@@ -86,7 +93,7 @@ npm run dev
 LLM_PROVIDER=deepseek
 DEEPSEEK_API_KEY=your-api-key
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_MODEL=deepseek-flash
 ```
 
 #### 方案二：OpenAI API
@@ -187,6 +194,7 @@ npm run lint
 
 #### 聊天
 - `POST /api/chat/send` - 发送消息
+- `POST /api/chat/stream` - 流式发送消息（SSE：思考过程 + 最终回复增量）
 - `GET /api/chat/welcome` - 获取欢迎消息
 - `GET /api/chat/conversations` - 获取会话历史列表
 
@@ -243,7 +251,7 @@ curl -X POST http://localhost:8000/api/events/ \
 | LLM_PROVIDER | LLM 提供商 | deepseek |
 | DEEPSEEK_API_KEY | DeepSeek API 密钥 | - |
 | DEEPSEEK_BASE_URL | DeepSeek API 基础 URL | https://api.deepseek.com |
-| DEEPSEEK_MODEL | DeepSeek 模型名 | deepseek-chat |
+| DEEPSEEK_MODEL | DeepSeek 模型名 | deepseek-flash |
 | OPENAI_API_KEY | OpenAI API 密钥 | - |
 | OPENAI_BASE_URL | OpenAI API 基础 URL | https://api.openai.com/v1 |
 | LLM_MODEL | OpenAI 模型名 | gpt-4o-mini |

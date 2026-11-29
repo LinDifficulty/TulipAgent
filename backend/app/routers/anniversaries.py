@@ -12,7 +12,8 @@ from ..models import Anniversary
 from ..models.account import Account
 from ..auth import get_current_account
 from ..sharing_utils import (
-    build_access_filter, can_access_item, can_modify_item,
+    apply_router_sharing_update,
+    build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
 
@@ -154,11 +155,15 @@ async def update_anniversary(
         anniversary.repeat_rule = data.repeat_rule
     if data.calendar_type is not None:
         anniversary.calendar_type = data.calendar_type
-    if data.scope is not None:
-        anniversary.scope = data.scope
-        anniversary.group_id = account.group_id if (data.scope == "shared" and not data.shared_with) else None
-    if data.shared_with is not None:
-        anniversary.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
+    apply_router_sharing_update(
+        anniversary,
+        scope=data.scope,
+        shared_with=data.shared_with,
+        group_id=await creator_group_id(
+            db, anniversary.created_by, str(account.id), account.group_id
+        ),
+        fields_set=data.model_fields_set,
+    )
 
     anniversary.updated_at = datetime.now(timezone.utc)
     await db.commit()

@@ -13,7 +13,8 @@ from ..auth import get_current_account
 from ..config import get_settings
 from ..services.rental_service import compute_monthly_breakdown
 from ..sharing_utils import (
-    build_access_filter, can_access_item, can_modify_item,
+    apply_router_sharing_update,
+    build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
 
@@ -227,7 +228,7 @@ async def update_meter_reading(
         new_date = datetime.strptime(data.reading_date, "%Y-%m-%d").date()
         existing = await db.execute(
             select(MeterReading).where(
-                MeterReading.created_by == str(account.id),
+                MeterReading.created_by == reading.created_by,
                 MeterReading.reading_date == new_date,
                 MeterReading.id != reading_id,
             )
@@ -244,11 +245,15 @@ async def update_meter_reading(
         reading.hot_water_reading = data.hot_water_reading
     if data.notes is not None:
         reading.notes = data.notes
-    if data.scope is not None:
-        reading.scope = data.scope
-        reading.group_id = account.group_id if (data.scope == "shared" and not data.shared_with) else None
-    if data.shared_with is not None:
-        reading.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
+    apply_router_sharing_update(
+        reading,
+        scope=data.scope,
+        shared_with=data.shared_with,
+        group_id=await creator_group_id(
+            db, reading.created_by, str(account.id), account.group_id
+        ),
+        fields_set=data.model_fields_set,
+    )
 
     reading.updated_at = datetime.now(timezone.utc)
     await db.commit()

@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { useAuth } from "@/contexts/auth-context";
 import { useBackHandler } from "@/lib/back-navigation";
+import { ImagePreview } from "@/components/ui/image-preview";
 import {
   CATEGORY_LABELS,
   CATEGORY_STYLES,
@@ -247,13 +248,19 @@ export function MerchantPanel({
                     >
                       <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-lg bg-muted">
                         {dish.image_url ? (
-                          <img
+                          <ImagePreview
                             src={menuFileUrl(dish.image_url)}
                             alt={dish.name}
-                            className={`h-full w-full object-cover ${
-                              dish.available ? "" : "opacity-50 grayscale"
-                            }`}
-                          />
+                            className="block h-full w-full cursor-zoom-in"
+                          >
+                            <img
+                              src={menuFileUrl(dish.image_url)}
+                              alt={dish.name}
+                              className={`h-full w-full object-cover ${
+                                dish.available ? "" : "opacity-50 grayscale"
+                              }`}
+                            />
+                          </ImagePreview>
                         ) : (
                           <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-orange-50 to-amber-100 dark:from-orange-950/30 dark:to-amber-950/20">
                             <Utensils className="h-5 w-5 text-orange-300/70 dark:text-orange-700/60" />

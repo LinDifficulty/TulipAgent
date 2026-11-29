@@ -88,6 +88,14 @@ export function daysUntilAnniversary(
 /**
  * 公历纪念日计算
  */
+/**
+ * 把日号夹到目标月份的最后一天，避免 31 号在 30 天月份溢出到下个月。
+ */
+function clampDay(year: number, month: number, day: number): number {
+  const lastDay = new Date(year, month + 1, 0).getDate();
+  return Math.min(day, lastDay);
+}
+
 function calcSolarDays(
   storedDate: Date,
   today: Date,
@@ -96,13 +104,18 @@ function calcSolarDays(
   const d = storedDate;
 
   if (repeatRule === "monthly") {
-    // 每月重复：取日号，放在本月或下月
-    let target = new Date(today.getFullYear(), today.getMonth(), d.getDate());
-    if (target <= today) {
+    // 每月重复：取日号（夹到月末），放在本月或下月
+    let target = new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      clampDay(today.getFullYear(), today.getMonth(), d.getDate())
+    );
+    if (target < today) {
+      const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1);
       target = new Date(
-        today.getFullYear(),
-        today.getMonth() + 1,
-        d.getDate()
+        nextMonth.getFullYear(),
+        nextMonth.getMonth(),
+        clampDay(nextMonth.getFullYear(), nextMonth.getMonth(), d.getDate())
       );
     }
     const diff = Math.ceil(
@@ -112,15 +125,19 @@ function calcSolarDays(
     return { days: diff, label: `还有 ${diff} 天` };
   }
 
-  // yearly (每年重复)
-  const thisYear = new Date(
+  // yearly (每年重复)：2月29日在平年回退到2月28日
+  let next = new Date(
     today.getFullYear(),
     d.getMonth(),
-    d.getDate()
+    clampDay(today.getFullYear(), d.getMonth(), d.getDate())
   );
-  let next = thisYear;
-  if (thisYear <= today) {
-    next = new Date(today.getFullYear() + 1, d.getMonth(), d.getDate());
+  if (next < today) {
+    const nextYear = today.getFullYear() + 1;
+    next = new Date(
+      nextYear,
+      d.getMonth(),
+      clampDay(nextYear, d.getMonth(), d.getDate())
+    );
   }
   const diff = Math.ceil(
     (next.getTime() - today.getTime()) / (1000 * 60 * 60 * 24)
@@ -177,7 +194,7 @@ function calcLunarDays(
       targetSolar.getDay()
     );
 
-    if (targetDate <= today) {
+    if (targetDate < today) {
       // 下个月
       let nextMonth = currentLunarMonth + 1;
       let nextYear = currentLunarYear;
@@ -234,7 +251,7 @@ function calcLunarDays(
     targetSolar.getDay()
   );
 
-  if (targetDate <= today) {
+  if (targetDate < today) {
     // 明年
     const nextLunarYear = currentLunarYear + 1;
     const nextMaxDay = getLunarMonthDays(nextLunarYear, lunarMonth);

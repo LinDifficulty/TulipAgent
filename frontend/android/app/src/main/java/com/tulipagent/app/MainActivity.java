@@ -1,7 +1,13 @@
 package com.tulipagent.app;
 
+import android.app.DownloadManager;
+import android.content.Context;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
+import android.webkit.URLUtil;
 import android.webkit.WebView;
+import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
 
@@ -14,6 +20,8 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        setupDownloadListener();
+
         // 接管系统返回键（含全面屏手势返回）：
         // 1. 先交给 Web（关闭弹窗 / 逐级返回页面）；
         // 2. Web 未处理时走 WebView 历史后退（例如 /admin → 首页）；
@@ -24,6 +32,80 @@ public class MainActivity extends BridgeActivity {
                 handleWebBack();
             }
         });
+    }
+
+    /**
+     * Android WebView 默认不会处理 <a download> 或 application/octet-stream 下载，
+     * 必须由 App 注册 DownloadListener，否则聊天里的文件卡片点了没有任何反应。
+     * 文件名优先从 URL 的 name 参数取（前端下载链接会附带），
+     * 保证「发票.pdf」保存下来仍然是「发票.pdf」而不是 uuid.bin。
+     */
+    private void setupDownloadListener() {
+        Bridge bridge = getBridge();
+        WebView webView = bridge != null ? bridge.getWebView() : null;
+        if (webView == null) {
+            return;
+        }
+
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {
+                return;
+            }
+            try {
+                Uri uri = Uri.parse(url);
+                String filename = sanitizeFileName(uri.getQueryParameter("name"));
+                if (filename == null || filename.isEmpty()) {
+                    filename = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                }
+
+                DownloadManager.Request request = new DownloadManager.Request(uri);
+                if (mimeType != null && !mimeType.isEmpty()) {
+                    request.setMimeType(mimeType);
+                }
+                if (userAgent != null && !userAgent.isEmpty()) {
+                    request.addRequestHeader("User-Agent", userAgent);
+                }
+                request.setTitle(filename);
+                request.setNotificationVisibility(
+                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                );
+                try {
+                    request.setDestinationInExternalPublicDir(
+                            Environment.DIRECTORY_DOWNLOADS,
+                            filename
+                    );
+                } catch (Exception ignored) {
+                    // Android 10+ 的分区存储可能不允许直接写公共下载目录，
+                    // 此时不指定目标位置，交给系统下载管理器选择默认位置。
+                }
+
+                DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                if (manager != null) {
+                    manager.enqueue(request);
+                    Toast.makeText(this, "开始下载：" + filename, Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "系统下载服务不可用", Toast.LENGTH_SHORT).show();
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "下载失败，请稍后重试", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    /** 只保留安全的文件名，避免 URL 参数造成路径穿越或非法字符 */
+    private String sanitizeFileName(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String name = raw.replace("\\", "_").replace("/", "_").replace("\u0000", "");
+        name = name.trim();
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)) {
+            return null;
+        }
+        if (name.length() > 120) {
+            name = name.substring(0, 120);
+        }
+        return name;
     }
 
     private void handleWebBack() {

@@ -12,7 +12,8 @@ from ..models.shopping import ShoppingItem
 from ..models.account import Account
 from ..auth import get_current_account
 from ..sharing_utils import (
-    build_access_filter, can_access_item, can_modify_item,
+    apply_router_sharing_update,
+    build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
 
@@ -102,10 +103,8 @@ class ShoppingItemResponse(BaseModel):
 # ==================== 辅助函数 ====================
 
 def check_item_access(item: ShoppingItem, account: Account) -> bool:
-    """检查是否具有读取权限（同组共享 + 所有者）"""
-    is_owner = item.created_by == str(account.id)
-    is_same_group = item.group_id is not None and account.group_id == item.group_id
-    return is_owner or is_same_group
+    """检查是否具有读取权限（所有者、同组共享、指定共享）"""
+    return can_access_item(item, account.id, account.group_id)
 
 
 # ==================== 路由 ====================
@@ -194,11 +193,15 @@ async def update_item(
         item.category = data.category
     if data.purchased is not None:
         item.purchased = data.purchased
-    if data.scope is not None:
-        item.scope = data.scope
-        item.group_id = account.group_id if (data.scope == "shared" and not data.shared_with) else None
-    if data.shared_with is not None:
-        item.shared_with = shared_with_to_json(data.shared_with) if data.scope == "shared" else None
+    apply_router_sharing_update(
+        item,
+        scope=data.scope,
+        shared_with=data.shared_with,
+        group_id=await creator_group_id(
+            db, item.created_by, str(account.id), account.group_id
+        ),
+        fields_set=data.model_fields_set,
+    )
 
     item.updated_at = datetime.now(timezone.utc)
     await db.commit()
@@ -217,7 +220,7 @@ async def toggle_purchased(
     if not item:
         raise HTTPException(status_code=404, detail="购物清单项不存在")
 
-    if not can_access_item(item, account.id, account.group_id):
+    if not (account.role == "admin" or can_access_item(item, account.id, account.group_id)):
         raise HTTPException(status_code=403, detail="无权操作此购物清单项")
 
     item.purchased = not item.purchased

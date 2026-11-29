@@ -5,6 +5,7 @@ from typing import AsyncGenerator
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
 from backend.app.database import Base, get_db
 from backend.app.main import app
@@ -13,7 +14,9 @@ from backend.app.main import app
 TEST_DATABASE_URL = "sqlite+aiosqlite:///./data/sqlite/test.db"
 
 # 创建测试引擎
-test_engine = create_async_engine(TEST_DATABASE_URL, echo=True)
+# NullPool：pytest 每个用例可能使用新的事件循环，连接池复用旧循环的连接
+# 会触发 MissingGreenlet，测试期间不做连接复用更稳定。
+test_engine = create_async_engine(TEST_DATABASE_URL, echo=True, poolclass=NullPool)
 
 # 创建会话工厂
 async def get_test_session():
@@ -31,8 +34,9 @@ def event_loop():
 
 @pytest.fixture(autouse=True)
 async def setup_database():
-    """设置测试数据库"""
+    """设置测试数据库（先清空，避免上次异常退出残留数据导致主键冲突）"""
     async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
     yield
     async with test_engine.begin() as conn:

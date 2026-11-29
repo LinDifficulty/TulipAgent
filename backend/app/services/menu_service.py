@@ -322,7 +322,8 @@ async def resolve_order_items(
     for raw in raw_items:
         dish_id = _field(raw, "dish_id")
         dish_name = (_field(raw, "dish_name") or "").strip()
-        quantity = _validate_quantity(_field(raw, "quantity", 1) or 1)
+        raw_quantity = _field(raw, "quantity", 1)
+        quantity = _validate_quantity(1 if raw_quantity is None else raw_quantity)
         notes = _clean_notes(_field(raw, "notes"))
 
         dish: Optional[Dish] = None

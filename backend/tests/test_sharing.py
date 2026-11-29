@@ -3,6 +3,7 @@ import pytest
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from backend.app.database import Base, get_db
 from backend.app.main import app
@@ -12,7 +13,7 @@ from backend.app.models.todo import Todo
 
 # 与 conftest 相同的测试数据库 URL（同一文件，表结构由 conftest 的 autouse fixture 管理）
 TEST_DATABASE_URL = "sqlite+aiosqlite:///./data/sqlite/test.db"
-test_engine = create_async_engine(TEST_DATABASE_URL)
+test_engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
 
 
 @pytest.fixture
@@ -989,3 +990,55 @@ async def test_tasks_rest_scope_switch_clears_shared_with(
     resp = await client.get("/api/tasks/", headers=user2)
     assert all(item["id"] != task_id for item in resp.json())
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint,create_payload,list_endpoint",
+    [
+        ("/api/todos/", {"title": "指定共享待办"}, "/api/todos/"),
+        (
+            "/api/anniversaries/",
+            {"title": "指定共享纪念日", "date": "2026-08-20"},
+            "/api/anniversaries/",
+        ),
+        ("/api/shopping/", {"name": "指定共享牛奶"}, "/api/shopping/"),
+    ],
+)
+async def test_rest_scope_switch_to_personal_clears_shared_with(
+    client_with_auth: AsyncClient,
+    setup_accounts,
+    endpoint: str,
+    create_payload: dict,
+    list_endpoint: str,
+):
+    """指定共享 -> personal 时必须清空 shared_with，原共享成员不可见"""
+    client = client_with_auth
+    user1 = {"Authorization": "Bearer token_user1"}
+    user2 = {"Authorization": "Bearer token_user2"}
+
+    resp = await client.post(
+        endpoint, json={**create_payload, "shared_with": ["2"]}, headers=user1
+    )
+    assert resp.status_code == 200, resp.text
+    item = resp.json()
+    assert item["shared_with"] == ["2"]
+
+    resp = await client.put(
+        f"{endpoint}{item['id']}", json={"scope": "personal"}, headers=user1
+    )
+    assert resp.status_code == 200, resp.text
+    updated = resp.json()
+    assert updated["scope"] == "personal"
+    assert updated["shared_with"] == []
+    assert updated.get("group_id") is None
+
+    resp = await client.get(list_endpoint, headers=user2)
+    assert response_ok(resp)
+    assert all(entry["id"] != item["id"] for entry in resp.json())
+
+
+def response_ok(response) -> bool:
+    """列表接口成功即可（不同 domain 返回字段不同）"""
+    assert response.status_code == 200, response.text
+    return True

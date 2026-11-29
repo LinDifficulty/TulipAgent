@@ -17,7 +17,10 @@ dependencies = [
     "aiosqlite>=0.20.0",
     # LangChain 生态
     "langchain-community>=0.4.2",
-    "langchain-openai>=0.3.0",
+    # 聊天流式输出依赖 ChatOpenAI 的 _convert_chunk_to_generation_chunk /
+    # _create_chat_result 私有钩子来保留 DeepSeek 的 reasoning_content，
+    # 1.3.2 已验证；上游大版本变更时需重新跑 tests/test_llm_reasoning.py
+    "langchain-openai>=1.3.2,<2",
     "langgraph>=1.2.5",
     # 定时任务
     "apscheduler>=3.10.0",
@@ -29,6 +32,11 @@ dependencies = [
     "python-multipart>=0.0.32",
     "langgraph-checkpoint-sqlite>=3.1.2",
     "tiktoken>=0.13.0",
+    # 聊天附件文件解析（PDF / Word / Excel / PPT）
+    "pypdf>=5.1.0",
+    "python-docx>=1.1.2",
+    "openpyxl>=3.1.5",
+    "python-pptx>=1.0.2",
 ]
 
 [project.optional-dependencies]

@@ -18,7 +18,8 @@ from ..config import get_settings
 from ..auth import get_current_account
 from ..services.package_service import detect_carrier, refresh_package_status
 from ..sharing_utils import (
-    build_access_filter, can_access_item, can_modify_item,
+    apply_router_sharing_update,
+    build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
 
@@ -288,11 +289,15 @@ async def update_package(
         package.item_name = pkg_data.item_name
     if pkg_data.phone is not None:
         package.phone = pkg_data.phone or None
-    if pkg_data.scope is not None:
-        package.scope = pkg_data.scope
-        package.group_id = account.group_id if (pkg_data.scope == "shared" and not pkg_data.shared_with) else None
-    if pkg_data.shared_with is not None:
-        package.shared_with = shared_with_to_json(pkg_data.shared_with) if pkg_data.scope == "shared" else None
+    apply_router_sharing_update(
+        package,
+        scope=pkg_data.scope,
+        shared_with=pkg_data.shared_with,
+        group_id=await creator_group_id(
+            db, package.created_by, str(account.id), account.group_id
+        ),
+        fields_set=pkg_data.model_fields_set,
+    )
 
     package.updated_at = datetime.now(timezone.utc)
     await db.commit()
@@ -311,7 +316,10 @@ async def refresh_package(
     if not package:
         raise HTTPException(status_code=404, detail="快递不存在")
 
-    # 刷新操作无需权限验证，同组成员均可刷新共享快递
+    # 刷新属于“操作共享数据”：创建者、管理员或可访问的共享成员
+    if not (account.role == "admin" or can_access_item(package, account.id, account.group_id)):
+        raise HTTPException(status_code=403, detail="无权刷新此快递")
+
     data = await refresh_package_status(package.carrier_code or "unknown", package.tracking_number, package.phone)
     package.status = data["status"]
     package.last_update = data["last_update"]

@@ -14,6 +14,7 @@ import {
 import { prepareImageForUpload } from "@/lib/image-utils";
 import { showToast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
+import { ImagePreview } from "@/components/ui/image-preview";
 import { DISH_CATEGORIES, CATEGORY_STYLES } from "./menu-constants";
 import {
   ImagePlus,
@@ -259,11 +260,18 @@ export function DishDialog({ open, dish, onClose, onSaved }: DishDialogProps) {
               <div className="flex items-start gap-3">
                 <div className="relative h-24 w-24 shrink-0 rounded-xl border border-dashed border-border bg-muted/30 overflow-hidden flex items-center justify-center">
                   {imageUrl ? (
-                    <img
+                    <ImagePreview
                       src={menuFileUrl(imageUrl)}
-                      alt="菜品预览"
-                      className="h-full w-full object-cover"
-                    />
+                      alt="菜品图片"
+                      label="查看菜品大图"
+                      className="block h-full w-full cursor-zoom-in"
+                    >
+                      <img
+                        src={menuFileUrl(imageUrl)}
+                        alt="菜品预览"
+                        className="h-full w-full object-cover"
+                      />
+                    </ImagePreview>
                   ) : (
                     <ImagePlus className="h-6 w-6 text-muted-foreground/25" />
                   )}

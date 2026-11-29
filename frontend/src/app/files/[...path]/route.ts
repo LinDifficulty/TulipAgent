@@ -11,8 +11,10 @@ const BACKEND_INTERNAL_URL = (
   process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
 
-// 只允许普通文件名，避免路径穿越
-const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
+// 只允许普通文件名，避免路径穿越。
+// 生成的文件可能带中文名（如「报告_已修改.docx」），因此这里放行 Unicode，
+// 但明确拒绝路径分隔符、控制字符和 "."/".."。
+const SAFE_SEGMENT = /^[^/\\\x00-\x1f]+$/;
 
 interface RouteContextParams {
   params: Promise<{ path: string[] }>;

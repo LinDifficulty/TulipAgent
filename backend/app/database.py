@@ -222,6 +222,20 @@ async def init_db():
                 logger.info("Dishes migrated to group-only sharing")
         except Exception:
             logger.warning("Dishes group-only migration skipped (table may not exist yet)")
+        # 自动迁移：给 conversations 表添加 attachments 列（聊天附件快照）
+        try:
+            await conn.execute(text("ALTER TABLE conversations ADD COLUMN attachments JSON"))
+        except Exception:
+            logger.debug("Column attachments already exists on conversations, skipping")
+        # 自动迁移：给 conversations 表添加推理过程与思考耗时列
+        try:
+            await conn.execute(text("ALTER TABLE conversations ADD COLUMN reasoning TEXT"))
+        except Exception:
+            logger.debug("Column reasoning already exists on conversations, skipping")
+        try:
+            await conn.execute(text("ALTER TABLE conversations ADD COLUMN reasoning_ms INTEGER"))
+        except Exception:
+            logger.debug("Column reasoning_ms already exists on conversations, skipping")
 
 
 async def close_db():

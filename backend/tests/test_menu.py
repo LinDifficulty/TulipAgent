@@ -5,6 +5,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from backend.app.models.account import Account
 from backend.app.models.dish import Dish
@@ -14,7 +15,7 @@ from backend.app.models.shopping import ShoppingItem
 
 # 与 conftest 使用同一个测试数据库文件
 TEST_DATABASE_URL = "sqlite+aiosqlite:///./data/sqlite/test.db"
-test_engine = create_async_engine(TEST_DATABASE_URL)
+test_engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
 
 
 def auth(token: str) -> dict[str, str]:

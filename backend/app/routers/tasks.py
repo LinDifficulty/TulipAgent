@@ -14,6 +14,7 @@ from ..sharing_utils import (
     build_access_filter,
     can_access_item,
     can_modify_item,
+    creator_group_id,
     shared_with_to_json,
     shared_with_from_json,
 )
@@ -250,7 +251,11 @@ async def update_task(
         effective_scope = (
             data.scope
             if "scope" in fields and data.scope is not None
-            else task.scope
+            else (
+                "shared"
+                if "shared_with" in fields and data.shared_with
+                else task.scope
+            )
         )
         if "shared_with" in fields:
             effective_shared = (
@@ -268,7 +273,13 @@ async def update_task(
         else:
             task.scope = "shared"
             task.shared_with = effective_shared
-            task.group_id = account.group_id if not effective_shared else None
+            task.group_id = (
+                None
+                if effective_shared
+                else await creator_group_id(
+                    db, task.created_by, str(account.id), account.group_id
+                )
+            )
 
     task.updated_at = datetime.now(timezone.utc)
     await db.commit()

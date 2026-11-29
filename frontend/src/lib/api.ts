@@ -38,12 +38,56 @@ async function authFetch(url: string, options?: RequestInit): Promise<Response> 
 export interface ChatRequest {
   message: string;
   session_id?: string;
+  attachment_ids?: number[];
 }
 
 export interface ChatResponse {
   response: string;
   session_id: string;
   tool_calls: Array<{ name: string; args: Record<string, unknown> }>;
+}
+
+/** 聊天附件（上传响应 / 会话历史快照共用） */
+export interface ChatAttachmentInfo {
+  id: number;
+  filename: string;
+  url: string;
+  mime_type: string;
+  size: number;
+  kind: "image" | "file";
+  description?: string | null;
+}
+
+function extractErrorDetail(err: unknown, fallback: string): string {
+  const detail = (err as { detail?: unknown })?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0] as { msg?: unknown };
+    if (typeof first?.msg === "string" && first.msg) return first.msg;
+  }
+  return fallback;
+}
+
+/** 把后端返回的相对文件地址补全为可访问的完整地址（图片预览用） */
+export function chatFileUrl(url?: string | null): string {
+  if (!url) return "";
+  if (/^https?:\/\//.test(url)) return url;
+  return `${API_BASE}${url}`;
+}
+
+/**
+ * 文件下载地址：保持同源相对路径，浏览器才会应用 <a download> 的文件名。
+ * 额外附带 name 参数，供 Android WebView 的 DownloadListener 还原原始文件名。
+ */
+export function chatFileDownloadUrl(
+  url?: string | null,
+  filename?: string | null
+): string {
+  const base = url || "";
+  if (!base) return "";
+  if (!filename) return base;
+  const separator = base.includes("?") ? "&" : "?";
+  return `${base}${separator}name=${encodeURIComponent(filename)}`;
 }
 
 export interface EventData {
@@ -81,7 +125,238 @@ export async function sendMessage(request: ChatRequest): Promise<ChatResponse> {
     headers: authHeaders(),
     body: JSON.stringify(request),
   });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "发送消息失败，请稍后再试"));
+  }
   return response.json();
+}
+
+/** 流式聊天结束时服务端给出的最终结果 */
+export interface ChatStreamDone {
+  response: string;
+  session_id: string;
+  /** 推理过程（模型思考 + agent 工具调用/结果）纯文本 */
+  reasoning: string;
+  /** 思考耗时（毫秒） */
+  reasoning_ms: number | null;
+  tool_calls: Array<{ name: string; args: Record<string, unknown> }>;
+}
+
+/** 流式聊天事件回调 */
+export interface ChatStreamHandlers {
+  /** 服务端生成/确认会话 ID（新会话在开始时下发） */
+  onSession?: (sessionId: string) => void;
+  /** 追加一段灰色思考内容（推理文本或工具操作） */
+  onTrace?: (text: string) => void;
+  /** 追加一段最终回复文本 */
+  onDelta?: (text: string) => void;
+  /** 当前轮的尝试性文本被判定为中间推理，前端应移入思考面板 */
+  onDemote?: () => void;
+  /** 流正常结束 */
+  onDone?: (result: ChatStreamDone) => void;
+}
+
+interface ChatStreamPayload {
+  type?: string;
+  session_id?: string;
+  text?: string;
+  message?: string;
+  response?: string;
+  reasoning?: string;
+  reasoning_ms?: number | null;
+  tool_calls?: Array<{ name: string; args: Record<string, unknown> }>;
+}
+
+/**
+ * 以 SSE 方式发送消息并实时接收事件。
+ *
+ * 服务端事件（data 为 JSON）：
+ * - meta:  {type, session_id}
+ * - trace: {type, text}  灰色思考内容增量
+ * - delta: {type, text}  答案增量
+ * - demote:{type}        把当前轮已输出的文本移入思考过程
+ * - done:  {type, response, session_id, reasoning, reasoning_ms, tool_calls}
+ * - error: {type, message}
+ *
+ * 注：EventSource 不支持 POST + Bearer 头，这里用 fetch + ReadableStream 解析 SSE。
+ */
+export async function streamChatMessage(
+  request: ChatRequest,
+  handlers: ChatStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  const response = await authFetch(`${API_BASE}/api/chat/stream`, {
+    method: "POST",
+    headers: { ...authHeaders(), Accept: "text/event-stream" },
+    body: JSON.stringify(request),
+    signal,
+  });
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    let err: unknown = {};
+    try {
+      err = text ? JSON.parse(text) : {};
+    } catch {
+      err = {};
+    }
+    throw new Error(extractErrorDetail(err, "发送消息失败，请稍后再试"));
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error("当前环境不支持流式回复");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let doneReceived = false;
+
+  const dispatch = (payload: ChatStreamPayload) => {
+    switch (payload.type) {
+      case "meta":
+        if (payload.session_id) handlers.onSession?.(payload.session_id);
+        break;
+      case "trace":
+        if (payload.text) handlers.onTrace?.(payload.text);
+        break;
+      case "delta":
+        if (payload.text) handlers.onDelta?.(payload.text);
+        break;
+      case "demote":
+        handlers.onDemote?.();
+        break;
+      case "done":
+        doneReceived = true;
+        handlers.onDone?.({
+          response: payload.response ?? "",
+          session_id: payload.session_id ?? request.session_id ?? "",
+          reasoning: payload.reasoning ?? "",
+          reasoning_ms: payload.reasoning_ms ?? null,
+          tool_calls: payload.tool_calls ?? [],
+        });
+        break;
+      case "error":
+        throw new Error(payload.message || "回复生成失败，请稍后再试");
+      default:
+        break;
+    }
+  };
+
+  try {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(
+          /\r\n/g,
+          "\n"
+        );
+
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          for (const line of frame.split("\n")) {
+            // 以 ':' 开头的是 SSE 注释/心跳，直接忽略
+            if (!line.startsWith("data:")) continue;
+            const data = line.slice(5).trim();
+            if (!data || data === "[DONE]") continue;
+            let parsed: ChatStreamPayload;
+            try {
+              parsed = JSON.parse(data) as ChatStreamPayload;
+            } catch {
+              continue;
+            }
+            dispatch(parsed);
+          }
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+    } catch (error) {
+      // 已经收到 done 后连接被对端关闭/网络抖动，不应把成功回复当成失败
+      if (!doneReceived) throw error;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!doneReceived) {
+    throw new Error("连接中断，回复没有完整返回，请重试");
+  }
+}
+
+const CHAT_UPLOAD_TIMEOUT_MS = 120000;
+
+/**
+ * 上传聊天附件（图片或普通文件）。
+ * 不手动设置 Content-Type，交给浏览器生成 multipart boundary。
+ * 支持外部 AbortSignal（取消上传），并有 120 秒超时兜底。
+ */
+export async function uploadChatAttachment(
+  file: File,
+  signal?: AbortSignal
+): Promise<ChatAttachmentInfo> {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const headers: Record<string, string> = {};
+  const token =
+    typeof window !== "undefined" ? localStorage.getItem("tulip_token") : null;
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, CHAT_UPLOAD_TIMEOUT_MS);
+  const forwardAbort = () => controller.abort();
+  signal?.addEventListener("abort", forwardAbort);
+
+  try {
+    const response = await authFetch(`${API_BASE}/api/chat/upload`, {
+      method: "POST",
+      headers,
+      body: formData,
+      signal: controller.signal,
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.message === "认证已过期，请重新登录") {
+        throw error;
+      }
+      if (timedOut) {
+        throw new Error("上传超时，请检查网络后重试");
+      }
+      if (signal?.aborted) {
+        throw new DOMException("上传已取消", "AbortError");
+      }
+      throw new Error("网络连接失败，请检查网络后重试");
+    });
+
+    if (!response.ok) {
+      // 反向代理（如 Nginx 的 413/502）会返回 HTML，解析 JSON 会失败，
+      // 这里先取文本再尝试解析，至少能带上 HTTP 状态码
+      const text = await response.text().catch(() => "");
+      let err: unknown = {};
+      try {
+        err = text ? JSON.parse(text) : {};
+      } catch {
+        err = {};
+      }
+      if (response.status === 413) {
+        throw new Error("文件太大，服务器拒绝上传");
+      }
+      throw new Error(
+        extractErrorDetail(err, `上传失败（HTTP ${response.status}）`)
+      );
+    }
+    return response.json();
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
 }
 
 export async function getWelcomeMessage(): Promise<string> {
@@ -106,6 +381,11 @@ export interface ConversationMessage {
   response: string;
   tool_calls: Array<{ name: string; args: Record<string, unknown> }> | null;
   created_at: string;
+  attachments?: ChatAttachmentInfo[] | null;
+  /** 推理过程（模型思考 + agent 工具操作） */
+  reasoning?: string | null;
+  /** 思考耗时（毫秒） */
+  reasoning_ms?: number | null;
 }
 
 export interface ConversationData {
@@ -1139,9 +1419,7 @@ function menuApiError(err: unknown, fallback: string): string {
 
 /** 把后端返回的相对图片地址补全为可访问的完整地址 */
 export function menuFileUrl(url?: string | null): string {
-  if (!url) return "";
-  if (/^https?:\/\//.test(url)) return url;
-  return `${API_BASE}${url}`;
+  return chatFileUrl(url);
 }
 
 export interface DishIngredient {

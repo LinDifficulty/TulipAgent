@@ -12,7 +12,8 @@ from ..models import Todo
 from ..models.account import Account
 from ..auth import get_current_account
 from ..sharing_utils import (
-    build_access_filter, can_access_item, can_modify_item,
+    apply_router_sharing_update,
+    build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
 
@@ -163,11 +164,15 @@ async def update_todo(
             todo.completed_at = datetime.now(timezone.utc)
         else:
             todo.completed_at = None
-    if todo_data.scope is not None:
-        todo.scope = todo_data.scope
-        todo.group_id = account.group_id if (todo_data.scope == "shared" and not todo_data.shared_with) else None
-    if todo_data.shared_with is not None:
-        todo.shared_with = shared_with_to_json(todo_data.shared_with) if todo_data.scope == "shared" else None
+    apply_router_sharing_update(
+        todo,
+        scope=todo_data.scope,
+        shared_with=todo_data.shared_with,
+        group_id=await creator_group_id(
+            db, todo.created_by, str(account.id), account.group_id
+        ),
+        fields_set=todo_data.model_fields_set,
+    )
 
     await db.commit()
     await db.refresh(todo)
@@ -186,7 +191,7 @@ async def complete_todo(
         raise HTTPException(status_code=404, detail="待办不存在")
 
     # 权限检查：创建者、管理员，或共享成员可操作
-    if not can_access_item(todo, account.id, account.group_id):
+    if not (account.role == "admin" or can_access_item(todo, account.id, account.group_id)):
         raise HTTPException(status_code=403, detail="无权操作此待办")
 
     todo.completed = True
@@ -208,7 +213,7 @@ async def restore_todo(
         raise HTTPException(status_code=404, detail="待办不存在")
 
     # 权限检查：创建者、管理员，或共享成员可操作
-    if not can_access_item(todo, account.id, account.group_id):
+    if not (account.role == "admin" or can_access_item(todo, account.id, account.group_id)):
         raise HTTPException(status_code=403, detail="无权操作此待办")
 
     todo.completed = False

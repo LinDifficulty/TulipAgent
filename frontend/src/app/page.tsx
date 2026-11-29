@@ -136,6 +136,22 @@ export default function Home() {
     }
   }, [isLoading, isAuthenticated, router]);
 
+  // 把文件拖到聊天区以外（左侧导航、弹窗遮罩等）时，阻止浏览器直接打开
+  // 本地文件导致整页跳走、丢失未发送的草稿和附件
+  useEffect(() => {
+    const preventFileDrop = (event: DragEvent) => {
+      if (event.dataTransfer?.types?.includes("Files")) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("dragover", preventFileDrop);
+    window.addEventListener("drop", preventFileDrop);
+    return () => {
+      window.removeEventListener("dragover", preventFileDrop);
+      window.removeEventListener("drop", preventFileDrop);
+    };
+  }, []);
+
   // 点击进入子页面时触发对应组件实例从数据库拉取最新数据
   useEffect(() => {
     if (workView === "packages") {

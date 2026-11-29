@@ -4,6 +4,78 @@ from langchain_core.language_models import BaseChatModel
 from ..config import get_settings
 
 
+_reasoning_chat_openai_cls = None
+
+
+def _get_chat_openai_cls():
+    """返回保留 reasoning_content 的 ChatOpenAI 子类（懒加载）。
+
+    langchain-openai 1.x 明确声明不会提取第三方兼容接口的非标准字段
+    `reasoning_content`。DeepSeek 推理模型会用它返回思维链；这里在流式
+    chunk 转换阶段把它塞回 additional_kwargs，供聊天界面的灰色思考面板展示。
+    """
+    global _reasoning_chat_openai_cls
+    if _reasoning_chat_openai_cls is not None:
+        return _reasoning_chat_openai_cls
+
+    from langchain_openai import ChatOpenAI
+
+    class ReasoningChatOpenAI(ChatOpenAI):
+        def _convert_chunk_to_generation_chunk(
+            self,
+            chunk,
+            default_chunk_class,
+            base_generation_info,
+        ):
+            generation = super()._convert_chunk_to_generation_chunk(
+                chunk, default_chunk_class, base_generation_info
+            )
+            if generation is None:
+                return None
+
+            choices = chunk.get("choices") or []
+            if not choices and isinstance(chunk.get("chunk"), dict):
+                choices = chunk["chunk"].get("choices") or []
+            if not choices:
+                return generation
+
+            delta = choices[0].get("delta") or {}
+            reasoning = delta.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                generation.message.additional_kwargs["reasoning_content"] = reasoning
+            return generation
+
+        def _create_chat_result(self, response, generation_info=None):
+            """非流式调用同样保留 reasoning_content（DeepSeek 只在 message 里返回一次）"""
+            result = super()._create_chat_result(response, generation_info)
+            if isinstance(response, dict):
+                choices = response.get("choices") or []
+            else:
+                choices = getattr(response, "choices", None) or []
+
+            for index, choice in enumerate(choices):
+                if index >= len(result.generations):
+                    break
+                if isinstance(choice, dict):
+                    message = choice.get("message") or {}
+                else:
+                    message = getattr(choice, "message", None)
+                    if hasattr(message, "model_dump"):
+                        message = message.model_dump()
+                if not isinstance(message, dict):
+                    continue
+                reasoning = message.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
+                    result.generations[index].message.additional_kwargs[
+                        "reasoning_content"
+                    ] = reasoning
+            return result
+
+    ReasoningChatOpenAI.__name__ = "ReasoningChatOpenAI"
+    _reasoning_chat_openai_cls = ReasoningChatOpenAI
+    return _reasoning_chat_openai_cls
+
+
 class LLMFactory:
     """LLM 工厂类，根据配置创建不同的 LLM 实例"""
 
@@ -48,9 +120,9 @@ class LLMFactory:
 @LLMFactory.register("openai")
 def create_openai_llm(settings, **kwargs) -> BaseChatModel:
     """创建 OpenAI LLM 实例"""
-    from langchain_openai import ChatOpenAI
+    chat_openai_cls = _get_chat_openai_cls()
 
-    return ChatOpenAI(
+    return chat_openai_cls(
         model=kwargs.get("model", settings.LLM_MODEL),
         temperature=kwargs.get("temperature", settings.LLM_TEMPERATURE),
         max_tokens=kwargs.get("max_tokens", settings.LLM_MAX_TOKENS),
@@ -67,7 +139,7 @@ def create_deepseek_llm(settings, **kwargs) -> BaseChatModel:
 
     DeepSeek 使用 OpenAI 兼容的 API 格式
     """
-    from langchain_openai import ChatOpenAI
+    chat_openai_cls = _get_chat_openai_cls()
 
     api_key = kwargs.get("api_key", settings.DEEPSEEK_API_KEY)
     base_url = kwargs.get("base_url", settings.DEEPSEEK_BASE_URL)
@@ -78,7 +150,7 @@ def create_deepseek_llm(settings, **kwargs) -> BaseChatModel:
             "DeepSeek API Key 未配置，请在 .env 文件中设置 DEEPSEEK_API_KEY"
         )
 
-    return ChatOpenAI(
+    return chat_openai_cls(
         model=model,
         temperature=kwargs.get("temperature", settings.LLM_TEMPERATURE),
         max_tokens=kwargs.get("max_tokens", settings.LLM_MAX_TOKENS),
@@ -142,3 +214,108 @@ def get_llm_info() -> dict:
         })
 
     return info
+
+
+def _current_model_name(settings) -> str:
+    """取当前 LLM_PROVIDER 对应的模型名"""
+    provider = (settings.LLM_PROVIDER or "").strip().lower()
+    if provider == "openai":
+        return settings.LLM_MODEL or ""
+    if provider == "deepseek":
+        return settings.DEEPSEEK_MODEL or ""
+    if provider == "ollama":
+        return settings.OLLAMA_MODEL or ""
+    return ""
+
+
+def main_model_supports_vision() -> bool:
+    """判断主聊天模型是否支持视觉输入（可被 LLM_VISION_ENABLED 强制覆盖）"""
+    settings = get_settings()
+    flag = (settings.LLM_VISION_ENABLED or "").strip().lower()
+    if flag in ("true", "1", "yes", "on"):
+        return True
+    if flag in ("false", "0", "no", "off"):
+        return False
+
+    # auto：按提供商 + 模型名启发式判断
+    provider = (settings.LLM_PROVIDER or "").strip().lower()
+    model = _current_model_name(settings).strip().lower()
+
+    if provider == "openai":
+        return any(
+            keyword in model
+            for keyword in ("gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-5", "o3", "o4", "vision")
+        )
+    if provider == "deepseek":
+        # deepseek-v4-flash 是纯文本模型；当前官方 deepseek-flash（含 -latest 等别名）
+        # 支持图片输入，v4.1 / vision / vl 命名的模型也按视觉模型处理
+        return (
+            "vision" in model
+            or "vl" in model
+            or "v4.1" in model
+            or model == "deepseek-flash"
+            or model.startswith("deepseek-flash-")
+        )
+    if provider == "ollama":
+        return any(
+            keyword in model
+            for keyword in ("llava", "vision", "vl", "gemma3", "minicpm-v", "moondream")
+        )
+    return False
+
+
+def get_vision_llm() -> BaseChatModel | None:
+    """创建独立视觉模型实例；未配置或不可用时返回 None"""
+    settings = get_settings()
+    provider = (settings.VISION_PROVIDER or settings.LLM_PROVIDER or "").strip().lower()
+
+    model = (settings.VISION_MODEL or "").strip()
+    if not model and provider == "deepseek":
+        model = (settings.DEEPSEEK_VISION_MODEL or "").strip()
+    if not model:
+        return None
+
+    if provider == "deepseek":
+        api_key = (settings.VISION_API_KEY or settings.DEEPSEEK_API_KEY or "").strip()
+        base_url = (settings.VISION_BASE_URL or settings.DEEPSEEK_BASE_URL or "").strip()
+        if not api_key:
+            return None
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=model,
+            temperature=0.2,
+            max_tokens=1200,
+            openai_api_key=api_key,
+            openai_api_base=base_url,
+            timeout=45,
+            max_retries=1,
+        )
+
+    if provider == "openai":
+        api_key = (settings.VISION_API_KEY or settings.OPENAI_API_KEY or "").strip()
+        base_url = (settings.VISION_BASE_URL or settings.OPENAI_BASE_URL or "").strip()
+        if not api_key:
+            return None
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=model,
+            temperature=0.2,
+            max_tokens=1200,
+            openai_api_key=api_key,
+            openai_api_base=base_url,
+            timeout=45,
+            max_retries=1,
+        )
+
+    if provider == "ollama":
+        from langchain_community.chat_models import ChatOllama
+
+        return ChatOllama(
+            model=model,
+            base_url=settings.VISION_BASE_URL or settings.OLLAMA_BASE_URL,
+            temperature=0.2,
+        )
+
+    return None

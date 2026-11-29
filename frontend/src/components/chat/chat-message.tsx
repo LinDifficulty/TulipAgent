@@ -1,6 +1,9 @@
 "use client";
 
 import { cn } from "@/lib/utils";
+import { chatFileUrl, type ChatAttachmentInfo } from "@/lib/api";
+import { ChatAttachments } from "./chat-attachments";
+import { ChatThinking, type ThinkingPhase } from "./chat-thinking";
 import { User, Bot } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -12,10 +15,20 @@ export interface Message {
   role: "user" | "assistant";
   content: string;
   timestamp: Date;
+  /** 用户消息附带的图片/文件（助手消息不使用） */
+  attachments?: ChatAttachmentInfo[];
+  /** 推理过程（模型思考 + agent 工具操作），灰色思考面板使用 */
+  thinking?: string;
+  /** 思考耗时（毫秒），从开始思考到开始输出答案 */
+  thinkingMs?: number;
+  /** 助手消息的流式阶段；历史消息为 done */
+  phase?: ThinkingPhase;
 }
 
 interface ChatMessageProps {
   message: Message;
+  /** 图片加载完成后通知列表（用于保持滚动贴底） */
+  onMediaLoad?: () => void;
 }
 
 const markdownComponents: Components = {
@@ -46,16 +59,24 @@ const markdownComponents: Components = {
   // 段落
   p: ({ children }) => <p className="mb-1.5 last:mb-0">{children}</p>,
   // 链接
-  a: ({ href, children }) => (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="text-primary underline underline-offset-2 hover:opacity-80"
-    >
-      {children}
-    </a>
-  ),
+  a: ({ href, children }) => {
+    const rawHref = href ?? "";
+    const isFile = rawHref.startsWith("/files/");
+    const resolved = isFile ? chatFileUrl(rawHref) : rawHref;
+    // 生成的文件提供下载；跨域时 download 属性会被浏览器忽略，但链接仍然可用
+    const isGenerated = rawHref.startsWith("/files/chat/generated/");
+    return (
+      <a
+        href={resolved}
+        target="_blank"
+        rel="noopener noreferrer"
+        {...(isGenerated ? { download: "" } : {})}
+        className="text-primary underline underline-offset-2 hover:opacity-80"
+      >
+        {children}
+      </a>
+    );
+  },
   // 列表
   ul: ({ children }) => (
     <ul className="list-disc pl-5 my-1.5 space-y-0.5">{children}</ul>
@@ -109,8 +130,13 @@ const markdownComponents: Components = {
   ),
 };
 
-export function ChatMessage({ message }: ChatMessageProps) {
+export function ChatMessage({ message, onMediaLoad }: ChatMessageProps) {
   const isUser = message.role === "user";
+  const showThinking =
+    !isUser &&
+    (!!message.thinking?.trim() || message.phase === "thinking");
+  // 思考阶段还没有答案时，不显示空的回复气泡
+  const showBubble = isUser || !!message.content || message.phase !== "thinking";
 
   return (
     <div
@@ -144,40 +170,66 @@ export function ChatMessage({ message }: ChatMessageProps) {
           isUser ? "items-end" : "items-start"
         )}
       >
-        <div
-          className={cn(
-            "relative px-4 py-3 md:px-5 md:py-3.5 text-[14px] leading-[1.7]",
-            isUser
-              ? [
-                  "bg-primary text-primary-foreground",
-                  "rounded-2xl rounded-tr-md",
-                  "shadow-sm shadow-primary/15",
-                ]
-              : [
-                  "bg-card",
-                  "border border-border/80",
-                  "text-card-foreground",
-                  "rounded-2xl rounded-tl-md",
-                  "shadow-sm",
-                ]
-          )}
-        >
-          {isUser ? (
-            <p className="whitespace-pre-wrap break-words text-render-optimized">
-              {message.content}
-            </p>
-          ) : (
-            <div className="markdown-body">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                rehypePlugins={[rehypeHighlight]}
-                components={markdownComponents}
-              >
-                {message.content}
-              </ReactMarkdown>
-            </div>
-          )}
-        </div>
+        {showThinking && (
+          <ChatThinking
+            text={message.thinking ?? ""}
+            phase={message.phase ?? "done"}
+            thinkingMs={message.thinkingMs}
+          />
+        )}
+
+        {showBubble && (
+          <div
+            className={cn(
+              "relative px-4 py-3 md:px-5 md:py-3.5 text-[14px] leading-[1.7]",
+              isUser
+                ? [
+                    "bg-primary text-primary-foreground",
+                    "rounded-2xl rounded-tr-md",
+                    "shadow-sm shadow-primary/15",
+                  ]
+                : [
+                    "bg-card",
+                    "border border-border/80",
+                    "text-card-foreground",
+                    "rounded-2xl rounded-tl-md",
+                    "shadow-sm",
+                  ]
+            )}
+          >
+            {isUser ? (
+              <div className="text-render-optimized">
+                {message.content && (
+                  <p className="whitespace-pre-wrap break-words">
+                    {message.content}
+                  </p>
+                )}
+                {message.attachments && message.attachments.length > 0 && (
+                  <div className={message.content ? "mt-1.5" : ""}>
+                    <ChatAttachments
+                      attachments={message.attachments}
+                      onImageLoad={onMediaLoad}
+                    />
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="markdown-body">
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  rehypePlugins={[rehypeHighlight]}
+                  components={markdownComponents}
+                >
+                  {message.content}
+                </ReactMarkdown>
+                {message.phase === "answering" && (
+                  <span className="ml-0.5 inline-block h-[14px] w-[6px] translate-y-[2px] rounded-[1px] bg-primary/60 animate-pulse" />
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <span
           className={cn(
             "text-[10px] md:text-[11px] text-muted-foreground/60 px-2 font-normal tabular-nums",

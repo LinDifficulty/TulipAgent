@@ -11,6 +11,7 @@ import {
   type MenuOrderData,
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { ImagePreview } from "@/components/ui/image-preview";
 import { QuantityStepper } from "./quantity-stepper";
 import { CATEGORY_LABELS, CATEGORY_STYLES } from "./menu-constants";
 import {
@@ -191,30 +192,36 @@ export function AddDishesDialog({
                       : "border-border/60 bg-background hover:bg-muted/30"
                   }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => toggleDish(dish.id)}
-                    disabled={submitting}
-                    className="relative h-12 w-12 shrink-0 rounded-lg bg-muted overflow-hidden flex items-center justify-center"
-                    aria-label={picked ? `取消选择${dish.name}` : `选择${dish.name}`}
-                  >
-                    {dish.image_url ? (
+                  {dish.image_url ? (
+                    <ImagePreview
+                      src={menuFileUrl(dish.image_url)}
+                      alt={dish.name}
+                      className="relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted"
+                    >
                       <img
                         src={menuFileUrl(dish.image_url)}
                         alt={dish.name}
                         className="h-full w-full object-cover"
                       />
-                    ) : (
-                      <Utensils className="h-5 w-5 text-muted-foreground/25" />
-                    )}
-                    {picked && (
-                      <span className="absolute inset-0 bg-orange-500/20 flex items-center justify-center">
-                        <span className="h-5 w-5 rounded-full bg-orange-500 text-white flex items-center justify-center">
-                          <Check className="h-3 w-3" />
+                      {picked && (
+                        <span className="absolute inset-0 bg-orange-500/20 flex items-center justify-center">
+                          <span className="h-5 w-5 rounded-full bg-orange-500 text-white flex items-center justify-center">
+                            <Check className="h-3 w-3" />
+                          </span>
                         </span>
-                      </span>
-                    )}
-                  </button>
+                      )}
+                    </ImagePreview>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => toggleDish(dish.id)}
+                      disabled={submitting}
+                      className="relative h-12 w-12 shrink-0 rounded-lg bg-muted overflow-hidden flex items-center justify-center"
+                      aria-label={picked ? `取消选择${dish.name}` : `选择${dish.name}`}
+                    >
+                      <Utensils className="h-5 w-5 text-muted-foreground/25" />
+                    </button>
+                  )}
 
                   <button
                     type="button"

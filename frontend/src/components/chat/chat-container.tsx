@@ -1,9 +1,31 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+  type DragEvent,
+} from "react";
 import { ChatMessage, Message } from "./chat-message";
+import type { ThinkingPhase } from "./chat-thinking";
 import { ChatInput } from "./chat-input";
-import { sendMessage, getWelcomeMessage, getConversation } from "@/lib/api";
+import {
+  streamChatMessage,
+  getWelcomeMessage,
+  getConversation,
+  uploadChatAttachment,
+  type ChatAttachmentInfo,
+} from "@/lib/api";
+import {
+  MAX_CHAT_ATTACHMENTS,
+  MAX_CHAT_ATTACHMENT_BYTES,
+  isHeicFile,
+  isImageFile,
+  type PendingAttachment,
+} from "@/lib/chat-files";
+import { prepareImageForUpload } from "@/lib/image-utils";
+import { showToast } from "@/lib/toast";
 import { v4 as uuidv4 } from "uuid";
 
 const STORAGE_KEY = "tulip_last_session_id";
@@ -13,53 +35,127 @@ interface ChatContainerProps {
   onSessionChange: (sessionId: string) => void;
 }
 
+/** 从任意异常里取出可展示的中文原因 */
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
+
 export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [pending, setPending] = useState<PendingAttachment[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const loadedSessionRef = useRef<string | null>(null);
+  const pendingRef = useRef<PendingAttachment[]>([]);
+  const dragCounterRef = useRef(0);
+  const uploadControllersRef = useRef(new Map<string, AbortController>());
+  const mountedRef = useRef(true);
+  // 流式回复的增量缓冲：按动画帧合并 setState，避免每个 token 都重渲染整页
+  const streamBufferRef = useRef<{
+    messageId: string;
+    answer: string;
+    trace: string;
+  } | null>(null);
+  const streamFrameRef = useRef<number | null>(null);
+  const streamStartedAtRef = useRef<number | null>(null);
+  const prevMessageCountRef = useRef(0);
+  const lastAutoScrollRef = useRef(0);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  };
+  /** 同步更新 pending 状态与 ref，保证异步上传回调和卸载清理都能拿到最新值 */
+  const updatePending = useCallback(
+    (updater: (prev: PendingAttachment[]) => PendingAttachment[]) => {
+      const next = updater(pendingRef.current);
+      pendingRef.current = next;
+      setPending(next);
+    },
+    []
+  );
 
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
-
-  // 加载会话消息
-  const loadSession = useCallback(async (sid: string) => {
-    setIsLoading(true);
-    try {
-      const data = await getConversation(sid);
-      if (data.messages.length > 0) {
-        const msgs: Message[] = [];
-        data.messages.forEach((row) => {
-          msgs.push({
-            id: `user-${row.id}`,
-            role: "user",
-            content: row.message,
-            timestamp: new Date(row.created_at),
-          });
-          msgs.push({
-            id: `assistant-${row.id}`,
-            role: "assistant",
-            content: row.response,
-            timestamp: new Date(row.created_at),
-          });
-        });
-        setMessages(msgs);
-      } else {
-        await loadWelcome();
-      }
-    } catch {
-      await loadWelcome();
-    } finally {
-      setIsLoading(false);
+  /** 把缓冲的流式增量写入消息状态（按动画帧合并，降低渲染频率） */
+  const flushStreamBuffer = useCallback(() => {
+    if (streamFrameRef.current !== null) {
+      cancelAnimationFrame(streamFrameRef.current);
+      streamFrameRef.current = null;
     }
+    const buffer = streamBufferRef.current;
+    if (!buffer || !mountedRef.current) return;
+
+    const { messageId, answer, trace } = buffer;
+    buffer.answer = "";
+    buffer.trace = "";
+    if (!answer && !trace) return;
+
+    setMessages((prev) =>
+      prev.map((message) => {
+        if (message.id !== messageId) return message;
+        const content = message.content + answer;
+        const thinking = (message.thinking ?? "") + trace;
+        const phase: ThinkingPhase =
+          content.length > 0 ? "answering" : message.phase ?? "thinking";
+        return {
+          ...message,
+          content,
+          thinking,
+          phase,
+          thinkingMs:
+            message.thinkingMs ??
+            (content.length > 0 && streamStartedAtRef.current !== null
+              ? Date.now() - streamStartedAtRef.current
+              : undefined),
+        };
+      })
+    );
   }, []);
 
-  const loadWelcome = async () => {
+  const scheduleStreamFlush = useCallback(() => {
+    if (streamFrameRef.current !== null) return;
+    streamFrameRef.current = requestAnimationFrame(() => {
+      streamFrameRef.current = null;
+      flushStreamBuffer();
+    });
+  }, [flushStreamBuffer]);
+
+  /** 丢弃尚未写入状态的流式缓冲（发送失败/组件卸载时） */
+  const discardStreamBuffer = useCallback(() => {
+    if (streamFrameRef.current !== null) {
+      cancelAnimationFrame(streamFrameRef.current);
+      streamFrameRef.current = null;
+    }
+    streamBufferRef.current = null;
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, []);
+
+  /** 图片加载/流式增量时，只有用户本来就在底部才继续贴底，避免打断向上翻阅 */
+  const scrollIfNearBottom = useCallback(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    const distance =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distance >= 200) return;
+    // 流式 token 每帧都会触发，节流一下，避免高频 smooth 滚动打架
+    const now = Date.now();
+    if (now - lastAutoScrollRef.current < 150) return;
+    lastAutoScrollRef.current = now;
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, []);
+
+  // 新增消息时贴底；流式增量只在本就接近底部时跟随，避免打断向上翻阅
+  useEffect(() => {
+    if (messages.length !== prevMessageCountRef.current) {
+      prevMessageCountRef.current = messages.length;
+      scrollToBottom();
+    } else {
+      scrollIfNearBottom();
+    }
+  }, [messages, scrollToBottom, scrollIfNearBottom]);
+
+  const loadWelcome = useCallback(async () => {
     try {
       const welcomeMsg = await getWelcomeMessage();
       setMessages([
@@ -68,6 +164,7 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
           role: "assistant",
           content: welcomeMsg,
           timestamp: new Date(),
+          phase: "done",
         },
       ]);
     } catch {
@@ -77,12 +174,53 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
           role: "assistant",
           content: "你好呀~ 我是 TulipAgent 🌷 有什么需要帮忙的吗？",
           timestamp: new Date(),
+          phase: "done",
         },
       ]);
     }
-  };
+  }, []);
+
+  // 加载会话消息
+  const loadSession = useCallback(
+    async (sid: string) => {
+      setIsLoading(true);
+      try {
+        const data = await getConversation(sid);
+        if (data.messages.length > 0) {
+          const msgs: Message[] = [];
+          data.messages.forEach((row) => {
+            msgs.push({
+              id: `user-${row.id}`,
+              role: "user",
+              content: row.message,
+              timestamp: new Date(row.created_at),
+              attachments: row.attachments ?? [],
+            });
+            msgs.push({
+              id: `assistant-${row.id}`,
+              role: "assistant",
+              content: row.response,
+              timestamp: new Date(row.created_at),
+              thinking: row.reasoning ?? undefined,
+              thinkingMs: row.reasoning_ms ?? undefined,
+              phase: "done",
+            });
+          });
+          setMessages(msgs);
+        } else {
+          await loadWelcome();
+        }
+      } catch {
+        await loadWelcome();
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [loadWelcome]
+  );
 
   // 初始加载
+  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (sessionId && sessionId !== loadedSessionRef.current) {
       loadedSessionRef.current = sessionId;
@@ -91,67 +229,394 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
       loadedSessionRef.current = null;
       loadWelcome();
     }
-  }, [sessionId, loadSession]);
+  }, [sessionId, loadSession, loadWelcome]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
-  const handleSend = async (content: string) => {
+  // 卸载时中止上传并释放所有未发送附件的预览 URL
+  useEffect(() => {
+    mountedRef.current = true;
+    const controllers = uploadControllersRef.current;
+    return () => {
+      mountedRef.current = false;
+      discardStreamBuffer();
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+      for (const item of pendingRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      pendingRef.current = [];
+    };
+  }, [discardStreamBuffer]);
+
+  const removeAttachment = useCallback(
+    (localId: string) => {
+      const controller = uploadControllersRef.current.get(localId);
+      if (controller) {
+        controller.abort();
+        uploadControllersRef.current.delete(localId);
+      }
+      const target = pendingRef.current.find((item) => item.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      updatePending((prev) => prev.filter((item) => item.localId !== localId));
+    },
+    [updatePending]
+  );
+
+  const addFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+
+      const remaining = MAX_CHAT_ATTACHMENTS - pendingRef.current.length;
+      if (remaining <= 0) {
+        showToast("最多上传 6 个附件", "info");
+        return;
+      }
+
+      // 同步占位，避免连续两次选择文件时突破数量上限
+      const accepted: PendingAttachment[] = [];
+      for (const file of files) {
+        if (accepted.length >= remaining) {
+          showToast("最多上传 6 个附件", "info");
+          break;
+        }
+        if (file.size > MAX_CHAT_ATTACHMENT_BYTES) {
+          showToast(`「${file.name}」超过 20MB，暂不支持上传`, "error");
+          continue;
+        }
+        accepted.push({
+          localId: uuidv4(),
+          file,
+          previewUrl: isImageFile(file) ? URL.createObjectURL(file) : null,
+          status: "uploading",
+        });
+      }
+      if (accepted.length === 0) return;
+
+      updatePending((prev) => [...prev, ...accepted]);
+
+      // 顺序处理：避免手机同时解码/压缩多张大图导致内存峰值
+      void (async () => {
+        for (const item of accepted) {
+          if (!mountedRef.current) break;
+
+          let prepared = item.file;
+          let previewUrl = item.previewUrl;
+
+          if (isImageFile(item.file)) {
+            try {
+              prepared = await prepareImageForUpload(item.file);
+            } catch (error) {
+              if (isHeicFile(item.file)) {
+                // HEIC 是浏览器/WebView 普遍无法解码的格式，提示用户换图
+                if (mountedRef.current) {
+                  showToast(
+                    errorMessage(error, "暂不支持该图片格式，请换一张 JPG / PNG 图片"),
+                    "error",
+                    4000
+                  );
+                }
+                removeAttachment(item.localId);
+                continue;
+              }
+              // 其它无法解码的“图片”（TIFF/SVG/AVIF 等）退化为普通文件上传
+              if (previewUrl) {
+                URL.revokeObjectURL(previewUrl);
+                previewUrl = null;
+                updatePending((prev) =>
+                  prev.map((current) =>
+                    current.localId === item.localId
+                      ? { ...current, previewUrl: null }
+                      : current
+                  )
+                );
+              }
+              prepared = item.file;
+            }
+          }
+
+          const controller = new AbortController();
+          uploadControllersRef.current.set(item.localId, controller);
+
+          // 压缩期间用户可能已经移除了这一项，此时不再发起上传
+          if (
+            !mountedRef.current ||
+            !pendingRef.current.some(
+              (current) => current.localId === item.localId
+            )
+          ) {
+            uploadControllersRef.current.delete(item.localId);
+            continue;
+          }
+
+          try {
+            const uploaded = await uploadChatAttachment(
+              prepared,
+              controller.signal
+            );
+            if (!mountedRef.current) break;
+            // 用户可能在上传期间移除了这一项
+            if (
+              !pendingRef.current.some((current) => current.localId === item.localId)
+            ) {
+              continue;
+            }
+            updatePending((prev) =>
+              prev.map((current) =>
+                current.localId === item.localId
+                  ? { ...current, status: "ready", uploaded }
+                  : current
+              )
+            );
+          } catch (error) {
+            if (!mountedRef.current) break;
+            if (controller.signal.aborted) continue;
+            if (
+              !pendingRef.current.some((current) => current.localId === item.localId)
+            ) {
+              continue;
+            }
+            removeAttachment(item.localId);
+            showToast(
+              errorMessage(error, "附件上传失败，请重试"),
+              "error",
+              4000
+            );
+          } finally {
+            uploadControllersRef.current.delete(item.localId);
+          }
+        }
+      })();
+    },
+    [removeAttachment, updatePending]
+  );
+
+  /** 发送消息并流式接收回复；返回是否成功，失败时保留输入文字和待发送附件供重试 */
+  const handleSend = async (content: string): Promise<boolean> => {
+    const current = pendingRef.current;
+    if (current.some((item) => item.status === "uploading")) {
+      showToast("附件还在上传中，请稍候", "info");
+      return false;
+    }
+
+    const uploaded: ChatAttachmentInfo[] = current
+      .filter((item) => item.status === "ready" && item.uploaded)
+      .map((item) => item.uploaded!);
+    const text = content.trim();
+    if (!text && uploaded.length === 0) return false;
+
     const userMessage: Message = {
       id: uuidv4(),
       role: "user",
-      content,
+      content: text,
       timestamp: new Date(),
+      attachments: uploaded,
     };
-    setMessages((prev) => [...prev, userMessage]);
+
+    // 点击发送后立即把附件移入消息气泡，清空输入框上方的待发送区
+    for (const item of current) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+    updatePending(() => []);
+
+    const assistantId = uuidv4();
+    const assistantMessage: Message = {
+      id: assistantId,
+      role: "assistant",
+      content: "",
+      thinking: "",
+      timestamp: new Date(),
+      phase: "thinking",
+    };
+
+    streamBufferRef.current = {
+      messageId: assistantId,
+      answer: "",
+      trace: "",
+    };
+    streamStartedAtRef.current = Date.now();
+
+    setMessages((prev) => [...prev, userMessage, assistantMessage]);
     setIsLoading(true);
 
+    let streamedSessionId = "";
+
     try {
-      const response = await sendMessage({
-        message: content,
-        session_id: sessionId || undefined,
-      });
+      await streamChatMessage(
+        {
+          message: text,
+          session_id: sessionId || undefined,
+          attachment_ids: uploaded.map((attachment) => attachment.id),
+        },
+        {
+          onSession: (sid) => {
+            streamedSessionId = sid;
+          },
+          onTrace: (chunk) => {
+            const buffer = streamBufferRef.current;
+            if (!buffer) return;
+            buffer.trace += chunk;
+            scheduleStreamFlush();
+          },
+          onDelta: (chunk) => {
+            const buffer = streamBufferRef.current;
+            if (!buffer) return;
+            buffer.answer += chunk;
+            scheduleStreamFlush();
+          },
+          onDemote: () => {
+            // 当前轮先按答案流式显示，确认是工具调用前的中间文本后移入思考面板
+            flushStreamBuffer();
+            setMessages((prev) =>
+              prev.map((message) => {
+                if (message.id !== assistantId || !message.content) {
+                  return message;
+                }
+                const thinking = message.thinking ?? "";
+                const separator =
+                  thinking && !thinking.endsWith("\n") ? "\n\n" : "";
+                return {
+                  ...message,
+                  thinking: thinking + separator + message.content,
+                  content: "",
+                  phase: "thinking" as ThinkingPhase,
+                  // 中间轮的“答案”不算数，等真正答案开始时重新计时
+                  thinkingMs: undefined,
+                };
+              })
+            );
+          },
+          onDone: (result) => {
+            flushStreamBuffer();
+            if (mountedRef.current) {
+              setMessages((prev) =>
+                prev.map((message) => {
+                  if (message.id !== assistantId) return message;
+                  return {
+                    ...message,
+                    content: result.response || message.content,
+                    thinking:
+                      result.reasoning || message.thinking || undefined,
+                    thinkingMs: result.reasoning_ms ?? message.thinkingMs,
+                    phase: "done" as ThinkingPhase,
+                  };
+                })
+              );
+            }
 
-      if (!sessionId) {
-        onSessionChange(response.session_id);
-        if (typeof window !== "undefined") {
-          localStorage.setItem(STORAGE_KEY, response.session_id);
+            const finalSessionId = result.session_id || streamedSessionId;
+            if (finalSessionId && !sessionId) {
+              // 标记为已加载，避免 page 更新 sessionId 后重新拉取并覆盖当前消息
+              loadedSessionRef.current = finalSessionId;
+              onSessionChange(finalSessionId);
+              if (typeof window !== "undefined") {
+                localStorage.setItem(STORAGE_KEY, finalSessionId);
+              }
+            }
+          },
         }
+      );
+      return true;
+    } catch (error) {
+      // 发送失败：撤回乐观消息，把附件恢复到输入框上方并重新生成预览，
+      // 输入框文字由 ChatInput 保留，用户可以直接重试
+      discardStreamBuffer();
+      const restored = current.map((item) => ({
+        ...item,
+        previewUrl: item.previewUrl
+          ? URL.createObjectURL(item.file)
+          : null,
+      }));
+      if (mountedRef.current) {
+        updatePending(() => restored);
+        setMessages((prev) =>
+          prev.filter(
+            (item) => item.id !== userMessage.id && item.id !== assistantId
+          )
+        );
       }
-
-      const assistantMessage: Message = {
-        id: uuidv4(),
-        role: "assistant",
-        content: response.response,
-        timestamp: new Date(),
-      };
-      setMessages((prev) => [...prev, assistantMessage]);
-    } catch {
-      const errorMessage: Message = {
-        id: uuidv4(),
-        role: "assistant",
-        content: "抱歉，出现了点问题，请稍后再试~",
-        timestamp: new Date(),
-      };
-      setMessages((prev) => [...prev, errorMessage]);
+      showToast(errorMessage(error, "发送失败，请稍后再试"), "error", 5000);
+      return false;
     } finally {
+      discardStreamBuffer();
+      streamStartedAtRef.current = null;
       setIsLoading(false);
     }
   };
 
+  const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // 回复中不显示拖拽浮层，drop 时再提示
+    if (isLoading) return;
+    dragCounterRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (dragCounterRef.current === 0) return;
+    dragCounterRef.current -= 1;
+    if (dragCounterRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragCounterRef.current = 0;
+    setIsDragging(false);
+    if (isLoading) {
+      showToast("请等待当前回复完成", "info");
+      return;
+    }
+    const files = Array.from(event.dataTransfer.files);
+    if (files.length > 0) addFiles(files);
+  };
+
+  const uploading = pending.some((item) => item.status === "uploading");
+  // 流式回复时由消息里的思考面板承担加载态，不再显示额外的打字指示器
+  const hasStreamingReply = messages.some(
+    (message) =>
+      message.role === "assistant" &&
+      (message.phase === "thinking" || message.phase === "answering")
+  );
+
   return (
-    <div className="flex flex-col h-full relative">
+    <div
+      className="flex flex-col h-full relative"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       {/* 消息列表 */}
-      <div className="flex-1 overflow-y-auto px-4 md:px-6 py-4 md:py-5 space-y-0.5 scroll-container">
+      <div
+        ref={messagesContainerRef}
+        className="flex-1 overflow-y-auto px-4 md:px-6 py-4 md:py-5 space-y-0.5 scroll-container"
+      >
         {messages.map((message, i) => (
           <div
             key={message.id}
             className="animate-fade-in-up"
             style={{ animationDelay: `${Math.min(i * 50, 250)}ms` }}
           >
-            <ChatMessage message={message} />
+            <ChatMessage message={message} onMediaLoad={scrollIfNearBottom} />
           </div>
         ))}
 
-        {/* Typing indicator */}
-        {isLoading && (
+        {/* Typing indicator（历史加载或等待首包时） */}
+        {isLoading && !hasStreamingReply && (
           <div className="flex gap-3 py-3 animate-fade-in">
             <div className="flex h-9 w-9 md:h-10 md:w-10 shrink-0 items-center justify-center rounded-full bg-secondary text-secondary-foreground">
               <svg
@@ -184,7 +649,23 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
         <div ref={messagesEndRef} />
       </div>
 
-      <ChatInput onSend={handleSend} disabled={isLoading} />
+      {/* 拖拽文件浮层 */}
+      {isDragging && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-background/70 backdrop-blur-sm">
+          <div className="rounded-2xl border-2 border-dashed border-primary/50 bg-card px-6 py-5 text-sm font-medium text-foreground shadow-lg">
+            松开即可添加文件
+          </div>
+        </div>
+      )}
+
+      <ChatInput
+        onSend={handleSend}
+        disabled={isLoading}
+        attachments={pending}
+        onAddFiles={addFiles}
+        onRemoveAttachment={removeAttachment}
+        uploading={uploading}
+      />
     </div>
   );
 }

@@ -10,6 +10,7 @@ import {
   type MenuOrderData,
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { ImagePreview } from "@/components/ui/image-preview";
 import type { MenuCartItem } from "./menu-constants";
 import { Check, Loader2, ShoppingCart, Utensils, X } from "lucide-react";
 
@@ -122,11 +123,17 @@ export function OrderCreateDialog({
                   >
                     <div className="h-12 w-12 shrink-0 rounded-lg bg-muted overflow-hidden flex items-center justify-center">
                       {dish.image_url ? (
-                        <img
+                        <ImagePreview
                           src={menuFileUrl(dish.image_url)}
                           alt={dish.name}
-                          className="h-full w-full object-cover"
-                        />
+                          className="block h-full w-full cursor-zoom-in"
+                        >
+                          <img
+                            src={menuFileUrl(dish.image_url)}
+                            alt={dish.name}
+                            className="h-full w-full object-cover"
+                          />
+                        </ImagePreview>
                       ) : (
                         <Utensils className="h-5 w-5 text-muted-foreground/25" />
                       )}

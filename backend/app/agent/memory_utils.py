@@ -4,6 +4,11 @@
 查询与记忆内容的相似度，用于 agent 上下文注入和 recall 工具排序。
 """
 
+# 记忆注入与 recall 共用的参数，避免两条路径行为不一致
+MAX_MEMORY_CONTEXT = 10        # 最多返回的上下文记忆条数
+MIN_RELEVANCE_SCORE = 0.05     # 相关记忆最低分（满分 1.0），低于则视为无关
+FALLBACK_MEMORY_COUNT = 5      # 无相关命中时退回最近 N 条
+
 
 def _char_ngrams(text: str) -> set[str]:
     """字符 bigram 集合，并包含 unigram 以兜底单字查询"""

@@ -73,7 +73,7 @@ curl http://localhost:8000/health
 LLM_PROVIDER=deepseek
 DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_MODEL=deepseek-flash
 ```
 
 **方式二：OpenAI（或兼容 API）**
@@ -227,7 +227,7 @@ data/
 ├── sqlite/
 │   └── tulipagent.db      # SQLite 主数据库（用户、事件、待办等）
 ├── chroma/                 # ChromaDB 向量存储（AI 对话记忆）
-└── files/                  # 用户上传文件（证书、证件等）
+└── files/                  # 用户上传文件（菜品图片、聊天附件等）
 ```
 
 ### 备份数据
@@ -279,10 +279,11 @@ server {
     listen 80;
     server_name your-domain.com;
 
-    # 上传文件大小限制。后端菜品图片上限 10MB，
-    # 前端上传前会先把手机照片压缩到 1MB 以内，这里留足余量即可。
-    # ⚠️ Nginx 默认只有 1m，不放开会导致手机照片上传直接返回 413。
-    client_max_body_size 12m;
+    # 上传文件大小限制。聊天附件单文件上限 20MB（CHAT_UPLOAD_MAX_MB），
+    # 菜品图片上限 10MB，且前端上传菜品照片前会先把手机照片压缩到 1MB 以内；
+    # 这里按聊天附件的上限留出余量。
+    # ⚠️ Nginx 默认只有 1m，不放开会导致手机照片/文件上传直接返回 413。
+    client_max_body_size 25m;
 
     # 前端静态资源
     location / {
@@ -291,6 +292,22 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 聊天流式回复（SSE）。必须关闭 Nginx 缓冲，否则 token 会被攒在
+    # 缓冲区里、前端仍然看起来像“一次性输出”；工具调用可能耗时较长，
+    # 因此把读超时放宽到 10 分钟（后端每 15 秒发送一次心跳）。
+    location = /api/chat/stream {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 600s;
     }
 
     # API 请求透传（前端用相对路径 /api/，Nginx 直接转发）
@@ -303,8 +320,8 @@ server {
         proxy_read_timeout 120s;
     }
 
-    # 上传的菜品图片（后端 /files 静态目录）。
-    # 旧版前端没有 /files 代理，必须配置这一段才能显示图片；
+    # 上传的菜品图片与聊天附件（后端 /files 静态目录）。
+    # 旧版前端没有 /files 代理，必须配置这一段才能显示图片/附件；
     # 新版前端也会经 BACKEND_INTERNAL_URL 在 Next.js 内部转发，
     # 这里直接转发只是少一层代理，二者不冲突。
     location /files/ {
@@ -325,6 +342,8 @@ server {
 
 > 修改后执行 `nginx -t && nginx -s reload` 生效。
 
+> 聊天附件以随机 UUID 文件名存放在 `FILES_DIR/chat/`，经 `/files/chat/*` 公开访问（无需登录即可凭链接访问）；删除聊天记录只会删除数据库中的消息与附件快照，**不会自动删除磁盘上的文件**，如需清理请手动删除 `data/files/chat/`。
+
 > 配置 HTTPS 可使用 `certbot` + Let's Encrypt 免费证书，此处不再展开。
 
 ## 常见问题
@@ -337,13 +356,13 @@ server {
 
 **A:** 检查 API Key 是否正确、网络是否能访问对应的 API 地址。使用 Ollama 时注意容器内需用 `host.docker.internal` 而非 `localhost`。
 
-### Q: 手机上（含安卓 App）上传菜品图片失败
+### Q: 手机上（含安卓 App）上传图片或文件失败
 
 **A:** 依次检查：
 
-1. **Nginx 请求体限制（最常见）**：Nginx 默认 `client_max_body_size 1m`，手机照片通常 2MB 以上，请求在到达后端前就被 `413 Request Entity Too Large` 拒绝。在 `server` 块中设置 `client_max_body_size 12m;`，执行 `nginx -t && nginx -s reload`。
-2. 前端上传前会自动把图片压缩到 1MB 以内（`frontend/src/lib/image-utils.ts`）；若仍失败，页面会显示具体原因（HTTP 状态码 / 后端返回的 detail）。
-3. 如果后端 8000 端口直接暴露给公网（不经 Nginx），则不受此项影响，按前端提示排查即可。
+1. **Nginx 请求体限制（最常见）**：Nginx 默认 `client_max_body_size 1m`，手机照片或聊天附件通常是几 MB 到 20MB，请求在到达后端前就被 `413 Request Entity Too Large` 拒绝。在 `server` 块中设置 `client_max_body_size 25m;`，执行 `nginx -t && nginx -s reload`。
+2. **后端大小限制**：聊天附件单文件上限为 20MB（`CHAT_UPLOAD_MAX_MB`），超出时后端返回 413 和中文提示；菜品图片前端上传前会自动压缩到 1MB 以内（`frontend/src/lib/image-utils.ts`）。若仍失败，页面会显示具体原因（HTTP 状态码 / 后端返回的 detail）。
+3. 如果后端 8000 端口直接暴露给公网（不经 Nginx），则不受第 1 项影响，按前端提示排查即可。
 
 ### Q: 菜品上传成功但图片显示不出来
 

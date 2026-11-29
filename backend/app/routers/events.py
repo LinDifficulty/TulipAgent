@@ -14,6 +14,7 @@ from ..sharing_utils import (
     build_access_filter,
     can_access_item,
     can_modify_item,
+    creator_group_id,
     shared_with_to_json,
     shared_with_from_json,
 )
@@ -294,7 +295,11 @@ async def update_event(
         effective_scope = (
             event_data.scope
             if "scope" in fields and event_data.scope is not None
-            else event.scope
+            else (
+                "shared"
+                if "shared_with" in fields and event_data.shared_with
+                else event.scope
+            )
         )
         if "shared_with" in fields:
             effective_shared = (
@@ -312,7 +317,13 @@ async def update_event(
         else:
             event.scope = "shared"
             event.shared_with = effective_shared
-            event.group_id = account.group_id if not effective_shared else None
+            event.group_id = (
+                None
+                if effective_shared
+                else await creator_group_id(
+                    db, event.created_by, str(account.id), account.group_id
+                )
+            )
 
     event.updated_at = datetime.now(timezone.utc)
     await db.commit()

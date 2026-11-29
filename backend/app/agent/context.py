@@ -5,3 +5,8 @@ from contextvars import ContextVar
 current_account_id: ContextVar[str | None] = ContextVar("current_account_id", default=None)
 current_group_id: ContextVar[int | None] = ContextVar("current_group_id", default=None)
 current_is_admin: ContextVar[bool] = ContextVar("current_is_admin", default=False)
+
+# 本轮对话中 file_tool 生成的文件列表（router 初始化为 []，工具追加）
+current_generated_files: ContextVar[list | None] = ContextVar(
+    "current_generated_files", default=None
+)
