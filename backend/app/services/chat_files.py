@@ -159,7 +159,7 @@ def _image_data_url_sync(att) -> str | None:
     return f"data:{mime_type};base64,{encoded}"
 
 
-async def _image_data_url(att) -> str | None:
+async def image_data_url(att) -> str | None:
     """把读文件 + base64 编码放到线程里，避免阻塞事件循环"""
     return await asyncio.to_thread(_image_data_url_sync, att)
 
@@ -169,7 +169,7 @@ async def describe_image(att) -> str | None:
     llm = get_vision_llm()
     if llm is None:
         return None
-    data_url = await _image_data_url(att)
+    data_url = await image_data_url(att)
     if not data_url:
         return None
     try:
@@ -258,7 +258,7 @@ async def build_user_message_content(
 
         if _is_image(att):
             if main_vision:
-                data_url = await _image_data_url(att)
+                data_url = await image_data_url(att)
                 if data_url:
                     image_blocks.append(
                         {"type": "image_url", "image_url": {"url": data_url}}

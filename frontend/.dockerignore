@@ -24,10 +24,26 @@ out/
 # Logs
 *.log
 npm-debug.log*
+dev_output.log
+
+# TypeScript 增量构建信息
+*.tsbuildinfo
+
+# Android / Capacitor（与 Next.js 构建无关，目录很大）
+android/
+android-web/
+scripts/
+capacitor.config.ts
+
+# 文档
+CLAUDE.md
+AGENTS.md
+README.md
 
 # OS files
 .DS_Store
 Thumbs.db
+*.stackdump
 
 # Testing
 coverage/

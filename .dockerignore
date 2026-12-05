@@ -1,21 +1,51 @@
-.venv
+# 后端镜像的构建上下文是仓库根目录（见 docker-compose.yml）。
+# 这里排除一切镜像不需要的内容，避免每次构建都把前端依赖、构建产物、
+# 数据库和上传文件（可能上 GB）传给 Docker daemon。
+# 前端构建使用 frontend/.dockerignore，不受本文件影响。
+
+# Git / 编辑器 / Claude 配置
 .git
 .gitignore
-.env
-.env.example
-.env.production.example
-.pytest_cache
-__pycache__
-*.pyc
-node_modules
-.next
-.python-version
-README.md
-AGENTS.md
+.github
 .claude
 .agents
 .idea
-uv.lock
-pytest.ini
+.vscode
+
+# Python 本地环境与缓存
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+**/__pycache__
+*.pyc
+**/*.pyc
 *.egg-info
-**/.DS_Store
+**/*.egg-info
+.python-version
+pytest.ini
+uv.lock
+
+# 与后端镜像无关的目录 / 大文件
+frontend
+data
+dist
+docs
+node_modules
+**/node_modules
+*.stackdump
+**/*.stackdump
+
+# 本地开发数据与测试（运行镜像不需要）
+backend/data
+backend/tests
+
+# 环境变量（绝不能打进镜像）
+.env
+.env.*
+
+# 其它辅助文件
+*.log
+start.bat
+stop.bat
+docker快捷指令.txt

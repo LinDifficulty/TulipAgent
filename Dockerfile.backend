@@ -1,25 +1,32 @@
 # ---- TulipAgent 后端 (FastAPI) ----
+# 构建原则：
+#   1. 依赖安装层只依赖 pyproject.toml，源码在依赖安装之后才复制
+#      —— 日常改业务代码不会触发依赖重新安装/下载；
+#   2. pip 下载缓存通过 BuildKit cache mount 复用
+#      —— 万不得已需要重装依赖时，也不必重新下载；
+#   3. 镜像里不保留 pip 缓存（cache mount 的内容不会写入镜像）。
 FROM python:3.12-slim
 
 WORKDIR /app
 
-# ========== 配置国内镜像源 ==========
-# 1. Debian apt 源 → 阿里云
-RUN sed -i 's|http://deb.debian.org|https://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && \
-    sed -i 's|http://security.debian.org|https://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources
-
-# 2. pip 源 → 阿里云
+# 国内镜像源（服务器无法直连 pypi.org 时使用）
 RUN pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/ && \
     pip config set install.trusted-host mirrors.aliyun.com
 
-# 先复制依赖文件，利用 Docker 缓存层
-COPY pyproject.toml ./
-COPY backend/ ./backend/
-COPY main.py ./
+ENV PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# 安装 setuptools（pyproject.toml 使用 setuptools 打包）并安装项目依赖
-RUN pip install --no-cache-dir setuptools && \
-    pip install --no-cache-dir .
+# 只复制 pyproject.toml：从中提取运行依赖并安装。
+# 不复制源码、也不安装项目本身（运行时直接以 /app 为工作目录导入代码）。
+# 只要 pyproject.toml 的 dependencies 不变，这一层就始终命中缓存。
+COPY pyproject.toml ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -c "import pathlib, tomllib; deps = tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['dependencies']; pathlib.Path('/tmp/requirements.txt').write_text('\n'.join(deps) + '\n', encoding='utf-8')" && \
+    pip install -r /tmp/requirements.txt
+
+# 业务代码放最后：改代码只会让下面这几层失效，依赖层保持缓存
+COPY main.py ./
+COPY backend/ ./backend/
 
 # 创建数据目录
 RUN mkdir -p /app/data/sqlite /app/data/chroma /app/data/files
@@ -27,7 +34,6 @@ RUN mkdir -p /app/data/sqlite /app/data/chroma /app/data/files
 EXPOSE 8000
 
 # 健康检查
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
 CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]

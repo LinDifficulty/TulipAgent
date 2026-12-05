@@ -4,6 +4,9 @@ FROM node:20-alpine AS builder
 # 使用 npmmirror 镜像源（服务器无法连接外网）
 RUN npm config set registry https://registry.npmmirror.com
 
+# 关闭 Next.js 遥测，避免构建时额外的网络请求
+ENV NEXT_TELEMETRY_DISABLED=1
+
 WORKDIR /app
 
 # 接收构建参数（docker-compose.yml 通过 build.args 传入）
@@ -17,7 +20,7 @@ COPY package.json package-lock.json ./
 # npm 缓存挂载：重复构建时无需重新下载依赖包
 # --prefer-offline：优先使用缓存，加速安装
 RUN --mount=type=cache,target=/root/.npm \
-    npm ci --prefer-offline
+    npm ci --prefer-offline --no-audit --no-fund
 
 COPY . .
 
@@ -33,6 +36,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
+ENV NEXT_TELEMETRY_DISABLED=1
 
 # 从构建阶段复制 Next.js standalone 产物
 COPY --from=builder /app/.next/standalone ./

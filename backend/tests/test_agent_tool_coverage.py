@@ -6,6 +6,7 @@
 - 快递物流轨迹、水电单价配置、记忆列表等只读能力
 """
 import json
+from datetime import date
 
 import pytest
 from sqlalchemy import select
@@ -18,6 +19,7 @@ from backend.app.agent.context import (
     current_is_admin,
 )
 from backend.app.models.account import Account
+from backend.app.models.anniversary import Anniversary
 from backend.app.models.dish import Dish
 from backend.app.models.dish_order import DishOrder, DishOrderItem
 from backend.app.models.event import Event
@@ -294,6 +296,114 @@ async def test_rental_list_exposes_id_and_config(tool_context):
         assert abs(get_settings().ELECTRICITY_PRICE - (original + 0.01)) < 1e-9
     finally:
         get_settings().ELECTRICITY_PRICE = original
+
+
+@pytest.mark.asyncio
+async def test_anniversary_add_accepts_lunar_month_day(tool_context, monkeypatch):
+    """Agent 可以直接传农历月日，由工具换算公历并给出农历倒计时"""
+    import backend.app.agent.tools as agent_tools
+
+    monkeypatch.setattr(agent_tools, "_today_shanghai", lambda: date(2026, 12, 5))
+
+    result = await agent_tools.anniversary_tool.ainvoke(
+        {
+            "action": "add",
+            "title": "奶奶农历生日",
+            "calendar_type": "lunar",
+            "lunar_month": 8,
+            "lunar_day": 15,
+            "repeat_rule": "yearly",
+        }
+    )
+    assert "已添加纪念日" in result
+    assert "农历八月十五" in result
+    assert "下次 2027-09-15" in result
+    assert "还有284天" in result
+
+    async with AsyncSession(test_engine) as session:
+        anniversary = await session.scalar(
+            select(Anniversary).where(Anniversary.title == "奶奶农历生日")
+        )
+        assert anniversary is not None
+        assert anniversary.calendar_type == "lunar"
+        # 锚定 2026 农历年：八月十五 → 2026-09-25
+        assert anniversary.date == date(2026, 9, 25)
+
+    listing = await agent_tools.anniversary_tool.ainvoke({"action": "list"})
+    assert "农历八月十五" in listing
+    assert "下次 2027-09-15" in listing
+
+
+@pytest.mark.asyncio
+async def test_anniversary_add_lunar_leap_month(tool_context, monkeypatch):
+    """闰月用负数传入；目标年份没有闰月时按同名平月计算"""
+    import backend.app.agent.tools as agent_tools
+
+    monkeypatch.setattr(agent_tools, "_today_shanghai", lambda: date(2026, 12, 5))
+
+    result = await agent_tools.anniversary_tool.ainvoke(
+        {
+            "action": "add",
+            "title": "闰六月初一",
+            "calendar_type": "lunar",
+            "lunar_year": 2025,
+            "lunar_month": -6,
+            "lunar_day": 1,
+            "repeat_rule": "yearly",
+        }
+    )
+    assert "已添加纪念日" in result
+    assert "闰六月初一" in result
+    assert "下次 2027-07-04" in result
+    assert "该年无闰月" in result
+
+    async with AsyncSession(test_engine) as session:
+        anniversary = await session.scalar(
+            select(Anniversary).where(Anniversary.title == "闰六月初一")
+        )
+        assert anniversary is not None
+        assert anniversary.date == date(2025, 7, 25)
+
+
+@pytest.mark.asyncio
+async def test_anniversary_update_accepts_lunar_month_day(tool_context, monkeypatch):
+    """编辑时也可以直接给农历月日，锚定年份取原日期的农历年"""
+    import backend.app.agent.tools as agent_tools
+
+    monkeypatch.setattr(agent_tools, "_today_shanghai", lambda: date(2026, 12, 5))
+
+    await agent_tools.anniversary_tool.ainvoke(
+        {
+            "action": "add",
+            "title": "改成农历",
+            "date": "2020-10-01",
+            "calendar_type": "solar",
+            "repeat_rule": "yearly",
+        }
+    )
+    async with AsyncSession(test_engine) as session:
+        anniversary = await session.scalar(
+            select(Anniversary).where(Anniversary.title == "改成农历")
+        )
+        anniversary_id = anniversary.id
+
+    result = await agent_tools.anniversary_tool.ainvoke(
+        {
+            "action": "update",
+            "anniversary_id": anniversary_id,
+            "calendar_type": "lunar",
+            "lunar_month": 9,
+            "lunar_day": 1,
+        }
+    )
+    assert "已更新纪念日" in result
+    assert "农历九月初一" in result
+
+    async with AsyncSession(test_engine) as session:
+        anniversary = await session.get(Anniversary, anniversary_id)
+        assert anniversary.calendar_type == "lunar"
+        # 原日期 2020-10-01 的农历年是 2020（八月十五）
+        assert anniversary.date == date(2020, 10, 17)
 
 
 @pytest.mark.asyncio

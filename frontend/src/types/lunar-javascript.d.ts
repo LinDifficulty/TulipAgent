@@ -5,6 +5,7 @@ declare module "lunar-javascript" {
     getMonth(): number;
     getDay(): number;
     getLunar(): Lunar;
+    toYmd(): string;
   }
 
   export class Lunar {
@@ -13,5 +14,12 @@ declare module "lunar-javascript" {
     getMonth(): number;
     getDay(): number;
     getSolar(): Solar;
+  }
+
+  export class LunarMonth {
+    static fromYm(year: number, month: number): LunarMonth | null;
+    getYear(): number;
+    getMonth(): number;
+    getDayCount(): number;
   }
 }

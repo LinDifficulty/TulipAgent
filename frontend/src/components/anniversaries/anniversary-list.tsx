@@ -15,6 +15,31 @@ import { AnniversaryEditDialog } from "./anniversary-edit-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ShareInfoSection } from "@/components/ui/share-info-section";
 
+/** 按「下次发生」排序：即将到来的在前，已过的不重复纪念日排最后。 */
+function sortAnniversaries(list: AnniversaryData[]): AnniversaryData[] {
+  const now = new Date();
+  return list
+    .map((item) => ({
+      item,
+      countdown: daysUntilAnniversary(
+        item.date,
+        item.calendar_type,
+        item.repeat_rule,
+        now
+      ),
+    }))
+    .sort((a, b) => {
+      const aPast = a.countdown.days < 0;
+      const bPast = b.countdown.days < 0;
+      if (aPast !== bPast) return aPast ? 1 : -1;
+      if (a.countdown.days !== b.countdown.days) {
+        return a.countdown.days - b.countdown.days;
+      }
+      return a.item.date.localeCompare(b.item.date);
+    })
+    .map(({ item }) => item);
+}
+
 export function AnniversaryList() {
   const { account, isAdmin } = useAuth();
   const [anniversaries, setAnniversaries] = useState<AnniversaryData[]>([]);
@@ -29,7 +54,7 @@ export function AnniversaryList() {
     try {
       setLoading(true);
       const data = await getAnniversaries();
-      setAnniversaries(data);
+      setAnniversaries(sortAnniversaries(data));
     } catch (error) {
       console.error("加载纪念日失败:", error);
     } finally {
@@ -43,6 +68,36 @@ export function AnniversaryList() {
 
   // 监听其他组件实例的数据变更
   useDataChangeListener("anniversaries", loadAnniversaries);
+
+  // 跨过午夜后重新渲染，避免倒计时停留在昨天
+  const [, setDayTick] = useState(0);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1
+      );
+      timer = setTimeout(() => {
+        setDayTick((tick) => tick + 1);
+        schedule();
+      }, nextMidnight.getTime() - now.getTime() + 1000);
+    };
+    schedule();
+    // 手机 WebView 切回前台时也刷新一次，避免后台定时器被节流后倒计时停留在旧日期
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setDayTick((tick) => tick + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, []);
 
   const handleDelete = async (id: number) => {
     setConfirmDeleteId(id);
@@ -62,13 +117,7 @@ export function AnniversaryList() {
   };
 
   const handleCreated = (anniversary: AnniversaryData) => {
-    setAnniversaries((prev) =>
-      [...prev, anniversary].sort((a, b) => {
-        const da = daysUntilAnniversary(a.date, a.calendar_type, a.repeat_rule).days;
-        const db = daysUntilAnniversary(b.date, b.calendar_type, b.repeat_rule).days;
-        return da - db;
-      })
-    );
+    setAnniversaries((prev) => sortAnniversaries([...prev, anniversary]));
     emitDataChange("anniversaries");
   };
 
@@ -79,14 +128,18 @@ export function AnniversaryList() {
 
   const handleUpdated = (updated: AnniversaryData) => {
     setAnniversaries((prev) =>
-      prev.map((a) => (a.id === updated.id ? updated : a)).sort((a, b) => {
-        const da = daysUntilAnniversary(a.date, a.calendar_type, a.repeat_rule).days;
-        const db = daysUntilAnniversary(b.date, b.calendar_type, b.repeat_rule).days;
-        return da - db;
-      })
+      sortAnniversaries(prev.map((a) => (a.id === updated.id ? updated : a)))
     );
     emitDataChange("anniversaries");
   };
+
+  const detailCountdown = detailAnniversary
+    ? daysUntilAnniversary(
+        detailAnniversary.date,
+        detailAnniversary.calendar_type,
+        detailAnniversary.repeat_rule
+      )
+    : null;
 
   return (
     <>
@@ -129,7 +182,8 @@ export function AnniversaryList() {
           ) : (
             <div className="space-y-2">
               {anniversaries.map((item, i) => {
-                const { days, label } = daysUntilAnniversary(item.date, item.calendar_type, item.repeat_rule);
+                const countdown = daysUntilAnniversary(item.date, item.calendar_type, item.repeat_rule);
+                const { days, label } = countdown;
                 const isLunar = item.calendar_type === "lunar";
                 const displayDate = isLunar ? toLunarDateString(item.date) : formatDate(item.date);
                 return (
@@ -163,8 +217,18 @@ export function AnniversaryList() {
                           {item.scope === "personal" ? "个人" : (item.shared_with && item.shared_with.length > 0) ? "指定共享" : "组内共享"}
                         </span>
                       </p>
-                      <p className={`text-[12px] mt-1.5 font-medium ${days === 0 ? "text-rose-500" : days <= 7 ? "text-amber-500" : "text-muted-foreground"}`}>
+                      <p className={`text-[12px] mt-1.5 font-medium ${days === 0 ? "text-rose-500" : days > 0 && days <= 7 ? "text-amber-500" : "text-muted-foreground"}`}>
                         {label}
+                        {item.repeat_rule !== "none" && countdown.nextDate !== item.date && (
+                          <span className="ml-1.5 font-normal text-muted-foreground/60">
+                            · 下次 {countdown.nextDate}
+                            {isLunar && countdown.lunarLabel
+                              ? `（农历${countdown.lunarLabel}${
+                                  countdown.leapFallback ? "，该年无闰月" : ""
+                                }）`
+                              : ""}
+                          </span>
+                        )}
                       </p>
                     </div>
                     {(item.created_by === String(account?.id) || isAdmin) && (
@@ -260,16 +324,30 @@ export function AnniversaryList() {
                   <span className="text-muted-foreground/60 w-14 shrink-0">日期</span>
                   <span className="text-foreground font-medium">
                     {detailAnniversary.calendar_type === "lunar"
-                      ? toLunarDateString(detailAnniversary.date)
+                      ? `农历${toLunarDateString(detailAnniversary.date)}`
                       : formatDate(detailAnniversary.date)}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="text-muted-foreground/60 w-14 shrink-0">倒计时</span>
-                  <span className={`font-medium ${daysUntilAnniversary(detailAnniversary.date, detailAnniversary.calendar_type, detailAnniversary.repeat_rule).days === 0 ? "text-rose-500" : daysUntilAnniversary(detailAnniversary.date, detailAnniversary.calendar_type, detailAnniversary.repeat_rule).days <= 7 ? "text-amber-500" : "text-foreground"}`}>
-                    {daysUntilAnniversary(detailAnniversary.date, detailAnniversary.calendar_type, detailAnniversary.repeat_rule).label}
+                  <span className={`font-medium ${detailCountdown?.days === 0 ? "text-rose-500" : detailCountdown && detailCountdown.days > 0 && detailCountdown.days <= 7 ? "text-amber-500" : detailCountdown && detailCountdown.days < 0 ? "text-muted-foreground" : "text-foreground"}`}>
+                    {detailCountdown?.label}
                   </span>
                 </div>
+                {detailAnniversary.repeat_rule !== "none" && detailCountdown && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-muted-foreground/60 w-14 shrink-0">下次</span>
+                    <span className="text-foreground font-medium">
+                      {detailCountdown.nextDate}
+                      {detailAnniversary.calendar_type === "lunar" && detailCountdown.lunarLabel
+                        ? `（农历${detailCountdown.lunarLabel}）`
+                        : ""}
+                      {detailCountdown.leapFallback && (
+                        <span className="ml-1 text-[10px] text-amber-500">该年无闰月</span>
+                      )}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
                   <span className="text-muted-foreground/60 w-14 shrink-0">重复</span>
                   <span className={`inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full ${

@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, ChevronUp, ChevronDown } from "lucide-react";
-import { Lunar, Solar } from "lunar-javascript";
+import { Lunar, LunarMonth, Solar } from "lunar-javascript";
 
 // ─── 工具函数 ───────────────────────────────────────────────────────────────
 
@@ -27,17 +27,34 @@ function getWeekday(year: number, month: number, day: number): number {
   return new Date(year, month - 1, day).getDay();
 }
 
-/** 获取农历月份的天数 */
+/** 获取农历月份的天数（month 为负数表示闰月） */
 function getLunarMonthDays(year: number, month: number): number {
-  for (let d = 30; d >= 29; d--) {
-    try {
-      Lunar.fromYmd(year, month, d);
-      return d;
-    } catch {
-      continue;
+  try {
+    return LunarMonth.fromYm(year, month)?.getDayCount() ?? 29;
+  } catch {
+    return 29;
+  }
+}
+
+/** 指定农历年是否存在闰某月 */
+function hasLeapMonth(year: number, month: number): boolean {
+  try {
+    return LunarMonth.fromYm(year, -month) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** 农历年的月份选项（含闰月，按实际顺序排列） */
+function lunarMonthOptions(year: number): { value: number; label: string }[] {
+  const options: { value: number; label: string }[] = [];
+  for (let m = 1; m <= 12; m++) {
+    options.push({ value: m, label: LUNAR_MONTH_NAMES[m] });
+    if (hasLeapMonth(year, m)) {
+      options.push({ value: -m, label: `闰${LUNAR_MONTH_NAMES[m]}` });
     }
   }
-  return 29;
+  return options;
 }
 
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
@@ -113,7 +130,7 @@ function CalendarGrid({ year, month, selectedDay, onSelectDay, today }: Calendar
 interface LunarCalendarGridProps {
   year: number;       // 公历年份（用于导航参考）
   lunarYear: number;  // 农历年份
-  month: number;      // 农历月份 1-12
+  month: number;      // 农历月份 1-12，负数表示闰月
   selectedDay: number | null;
   onSelectDay: (day: number) => void;
 }
@@ -169,10 +186,17 @@ function LunarCalendarGrid({ year, lunarYear, month, selectedDay, onSelectDay }:
 interface YearMonthSelectorProps {
   year: number;
   month: number;
+  /** 自定义月份选项（农历需要包含闰月） */
+  monthOptions?: { value: number; label: string }[];
   onSelectYearMonth: (year: number, month: number) => void;
 }
 
-function YearMonthSelector({ year, month, onSelectYearMonth }: YearMonthSelectorProps) {
+function YearMonthSelector({
+  year,
+  month,
+  monthOptions,
+  onSelectYearMonth,
+}: YearMonthSelectorProps) {
   const [viewMode, setViewMode] = useState<"year" | "month">("year");
   const [yearRangeStart, setYearRangeStart] = useState(
     Math.floor((year - 1900) / 12) * 12 + 1900
@@ -182,9 +206,15 @@ function YearMonthSelector({ year, month, onSelectYearMonth }: YearMonthSelector
     Array.from({ length: 12 }, (_, i) => yearRangeStart + i),
   [yearRangeStart]);
 
-  const months = useMemo(() =>
-    Array.from({ length: 12 }, (_, i) => i + 1),
-  []);
+  const monthItems = useMemo(
+    () =>
+      monthOptions ??
+      Array.from({ length: 12 }, (_, i) => ({
+        value: i + 1,
+        label: MONTHS[i],
+      })),
+    [monthOptions]
+  );
 
   if (viewMode === "year") {
     return (
@@ -247,18 +277,18 @@ function YearMonthSelector({ year, month, onSelectYearMonth }: YearMonthSelector
       </div>
       {/* 月份网格 */}
       <div className="grid grid-cols-4 gap-1.5">
-        {months.map((m) => (
+        {monthItems.map(({ value, label }) => (
           <button
-            key={m}
+            key={value}
             type="button"
-            onClick={() => onSelectYearMonth(year, m)}
+            onClick={() => onSelectYearMonth(year, value)}
             className={`h-10 rounded-lg text-sm font-medium transition-all ${
-              m === month
+              value === month
                 ? "bg-primary text-primary-foreground shadow-sm"
                 : "text-foreground hover:bg-muted"
             }`}
           >
-            {MONTHS[m - 1]}
+            {label}
           </button>
         ))}
       </div>
@@ -456,11 +486,20 @@ export function DatePicker({
     return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
   }, []);
 
-  // ── 公历月份导航 ──
+  // ── 月份导航（农历包含闰月） ──
   const handlePrevMonth = () => {
     if (calendarType === "lunar") {
-      if (lunarMonth === 1) { setLunarYear(lunarYear - 1); setLunarMonth(12); }
-      else setLunarMonth(lunarMonth - 1);
+      if (lunarMonth < 0) {
+        // 闰月 → 同名平月
+        setLunarMonth(-lunarMonth);
+      } else if (lunarMonth === 1) {
+        const prevYear = lunarYear - 1;
+        setLunarYear(prevYear);
+        setLunarMonth(hasLeapMonth(prevYear, 12) ? -12 : 12);
+      } else {
+        const prev = lunarMonth - 1;
+        setLunarMonth(hasLeapMonth(lunarYear, prev) ? -prev : prev);
+      }
     } else {
       if (month === 1) { setYear(year - 1); setMonth(12); }
       else setMonth(month - 1);
@@ -469,8 +508,18 @@ export function DatePicker({
 
   const handleNextMonth = () => {
     if (calendarType === "lunar") {
-      if (lunarMonth === 12) { setLunarYear(lunarYear + 1); setLunarMonth(1); }
-      else setLunarMonth(lunarMonth + 1);
+      if (lunarMonth < 0) {
+        const next = -lunarMonth + 1;
+        if (next > 12) { setLunarYear(lunarYear + 1); setLunarMonth(1); }
+        else setLunarMonth(next);
+      } else if (hasLeapMonth(lunarYear, lunarMonth)) {
+        setLunarMonth(-lunarMonth);
+      } else if (lunarMonth === 12) {
+        setLunarYear(lunarYear + 1);
+        setLunarMonth(1);
+      } else {
+        setLunarMonth(lunarMonth + 1);
+      }
     } else {
       if (month === 12) { setYear(year + 1); setMonth(1); }
       else setMonth(month + 1);
@@ -503,8 +552,11 @@ export function DatePicker({
   if (!open) return null;
 
   const isLunar = calendarType === "lunar";
+  const lunarMonthLabel = `${lunarMonth < 0 ? "闰" : ""}${
+    LUNAR_MONTH_NAMES[Math.abs(lunarMonth)] || `${Math.abs(lunarMonth)}月`
+  }`;
   const headerLabel = isLunar
-    ? `${lunarYear}年${LUNAR_MONTH_NAMES[lunarMonth] || lunarMonth + "月"}`
+    ? `${lunarYear}年${lunarMonthLabel}`
     : `${year}年${MONTHS[month - 1]}`;
 
   const dialog = (
@@ -590,10 +642,15 @@ export function DatePicker({
           <YearMonthSelector
             year={isLunar ? lunarYear : year}
             month={isLunar ? lunarMonth : month}
+            monthOptions={isLunar ? lunarMonthOptions(lunarYear) : undefined}
             onSelectYearMonth={(y, m) => {
               if (isLunar) {
+                // 换年后若原来的闰月不存在，回退到同名平月
+                const normalized = lunarMonthOptions(y).some((opt) => opt.value === m)
+                  ? m
+                  : Math.abs(m);
                 setLunarYear(y);
-                setLunarMonth(m);
+                setLunarMonth(normalized);
               } else {
                 setYear(y);
                 setMonth(m);

@@ -36,13 +36,18 @@ cp .env.production.example .env
 
 编辑 `.env` 文件，至少需要配置 **LLM 提供商** 的 API Key。详见 [环境变量配置](#环境变量配置)。
 
-### 2. 一键启动
+### 2. 一键部署
 
 ```bash
-docker compose up -d
+bash deploy.sh
 ```
 
-第一次启动会构建镜像（约 2-5 分钟），后续启动直接复用已有镜像。
+脚本会依次完成：拉取最新代码 → 判断哪些服务需要重建 → 构建并启动 → 清理旧镜像。
+
+- **首次运行**会构建前后端镜像并下载依赖（约 2-5 分钟，取决于网络）。
+- **后续更新**同样只执行 `bash deploy.sh`，脚本会根据上次部署的 commit 自动判断只重建改动过的服务，依赖层和 npm 缓存都会被复用，不会重新下载全部依赖。
+
+> 也可以不用脚本，手动执行 `docker compose up -d`。
 
 ### 3. 验证服务
 
@@ -154,22 +159,57 @@ docker compose restart
 docker compose down
 ```
 
-### 重新构建
+### 增量部署（日常更新）
 
-修改代码后需要重新构建镜像：
+日常更新只需一条命令：
 
 ```bash
-# 拉取最新代码后重新构建并启动
-docker compose up -d --build
+bash deploy.sh
+```
 
-# 仅重建后端
+脚本会记录上次部署的 commit，对比本次改动的文件，只重建受影响的服务
+（改后端不会重跑前端 `next build`，改前端不会重装 Python 依赖），然后清理旧镜像。
+
+可选参数：
+
+```bash
+bash deploy.sh backend    # 强制只重建后端
+bash deploy.sh frontend   # 强制只重建前端
+bash deploy.sh --all      # 强制重建前后端
+bash deploy.sh --no-pull  # 代码已手动更新时，跳过 git pull
+```
+
+底层缓存机制：
+
+- **后端**：依赖安装层只依赖 `pyproject.toml`。只要 dependencies 不变，改 Python 代码不会触发依赖重装（通常只耗时几秒）。
+- **前端**：`package.json` / `package-lock.json` 不变时，直接复用 npm 缓存和 `node_modules` 层，只重跑 `next build`。
+- **下载缓存**：pip / npm 的下载缓存通过 BuildKit cache mount 保存在构建机上，不会写进镜像。
+
+也可以不用脚本，手动只重建改动的一方：
+
+```bash
 docker compose up -d --build backend
-
-# 仅重建前端
 docker compose up -d --build frontend
+```
 
-# 清理旧镜像（释放磁盘空间）
+> 第一次构建或依赖文件变化时仍会下载一次依赖，之后重建都会命中缓存。
+> 缓存挂载需要 BuildKit（Docker Compose v2 默认开启）。
+>
+> 修改 `.env` 后同样执行 `bash deploy.sh`（无需重建镜像）。如果容器没有应用新配置，
+> 可手动执行 `docker compose up -d --force-recreate`。
+
+### 清理构建缓存与旧镜像
+
+```bash
+# 查看空间占用
+docker system df
+
+# 清理旧的悬空镜像
 docker image prune -f
+
+# 需要释放更多空间时才清理构建缓存
+# （清理后下一次构建会重新下载依赖，谨慎执行）
+docker builder prune -f
 ```
 
 ### 容器状态检查
@@ -385,9 +425,10 @@ curl -I http://你的地址/files/menu/<实际文件名>.jpg
 ### Q: 如何更新到最新版本？
 
 ```bash
-git pull                          # 拉取最新代码
-docker compose up -d --build      # 重新构建并启动
+bash deploy.sh
 ```
+
+脚本会自动拉取代码、只重建改动过的服务并清理旧镜像。依赖层和 npm 缓存会被复用，不会每次重新下载全部依赖。详见 [增量部署](#增量部署日常更新)。
 
 ### Q: 端口被占用
 
@@ -395,9 +436,9 @@ docker compose up -d --build      # 重新构建并启动
 
 ### Q: 镜像构建失败
 
-**A:** Dockerfile 中配置了阿里云和 npmmirror 镜像源，如果你的网络无法访问这些源，请修改：
+**A:** Dockerfile 中配置了阿里云 pip 源和 npmmirror 镜像源，如果你的网络无法访问这些源，请修改：
 
-- `Dockerfile.backend`：删除或替换 `sed` 和 `pip config set` 行
+- `Dockerfile.backend`：删除或替换 `pip config set` 两行
 - `Dockerfile.frontend`：删除 `npm config set registry` 行
 
 ### Q: 如何查看 AI 对话调试信息？

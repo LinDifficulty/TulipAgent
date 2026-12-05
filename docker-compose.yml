@@ -1,4 +1,7 @@
-version: '3.8'
+# 日常更新只需重建改动的一方，依赖层 / npm 缓存会被复用，不会重新下载全部依赖：
+#   docker compose up -d --build backend     # 只重建后端（改 Python 代码时）
+#   docker compose up -d --build frontend    # 只重建前端（改界面时）
+#   docker compose up -d --build             # 两边都重建
 
 services:
   # ============================================================
@@ -20,6 +23,12 @@ services:
       # 持久化数据：SQLite / ChromaDB / 上传文件
       # bind mount → 数据库文件直接映射到宿主机 ./data 目录，方便备份/同步
       - ./data:/app/data
+    logging:
+      # 限制日志文件大小，避免长期运行占满磁盘
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - tulipagent-network
 
@@ -44,6 +53,11 @@ services:
       # Next.js 把 /files/*（菜品图片）转发到后端容器；
       # 若 Nginx 已直接代理 /files/ 到后端，此变量不生效也不影响
       - BACKEND_INTERNAL_URL=http://backend:8000
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       backend:
         condition: service_healthy

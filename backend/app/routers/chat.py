@@ -20,6 +20,7 @@ from ..agent.message_utils import content_to_text, prune_image_blocks
 from ..agent.prompts import WELCOME_MESSAGE
 from ..agent.context import (
     current_account_id,
+    current_attachment_ids,
     current_generated_files,
     current_group_id,
     current_is_admin,
@@ -310,6 +311,7 @@ async def send_message(
     current_group_id.set(account.group_id)
     current_is_admin.set(account.role == "admin")
     current_generated_files.set([])
+    current_attachment_ids.set(tuple(att.id for att in attachments))
 
     # 调用 Agent（传递账户信息用于组过滤）
     try:
@@ -405,6 +407,7 @@ async def stream_message(
         current_group_id.set(account.group_id)
         current_is_admin.set(account.role == "admin")
         current_generated_files.set([])
+        current_attachment_ids.set(tuple(att.id for att in attachments))
 
         yield sse_event({"type": "meta", "session_id": session_id})
 

@@ -4,6 +4,7 @@ import {
   useState,
   useRef,
   useEffect,
+  useLayoutEffect,
   useCallback,
   type DragEvent,
 } from "react";
@@ -30,6 +31,10 @@ import { v4 as uuidv4 } from "uuid";
 
 const STORAGE_KEY = "tulip_last_session_id";
 
+// SSR 阶段 useLayoutEffect 会告警；客户端用它保证贴底发生在首帧绘制之前
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 interface ChatContainerProps {
   sessionId: string | null;
   onSessionChange: (sessionId: string) => void;
@@ -46,8 +51,9 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
   const [isLoading, setIsLoading] = useState(false);
   const [pending, setPending] = useState<PendingAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
+  // 首次填充消息（打开历史会话/欢迎语）时直接贴底，不做平滑滚动
+  const jumpToBottomRef = useRef(true);
   const loadedSessionRef = useRef<string | null>(null);
   const pendingRef = useRef<PendingAttachment[]>([]);
   const dragCounterRef = useRef(0);
@@ -127,8 +133,14 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
     streamBufferRef.current = null;
   }, []);
 
-  const scrollToBottom = useCallback(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  /**
+   * 只滚动消息容器本身（不用 scrollIntoView，避免连带滚动祖先元素）。
+   * behavior="auto" 用于历史会话首次填充：直接贴底，不做长距离平滑滚动动画。
+   */
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    container.scrollTo({ top: container.scrollHeight, behavior });
   }, []);
 
   /** 图片加载/流式增量时，只有用户本来就在底部才继续贴底，避免打断向上翻阅 */
@@ -142,14 +154,17 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
     const now = Date.now();
     if (now - lastAutoScrollRef.current < 150) return;
     lastAutoScrollRef.current = now;
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, []);
+    scrollToBottom("smooth");
+  }, [scrollToBottom]);
 
-  // 新增消息时贴底；流式增量只在本就接近底部时跟随，避免打断向上翻阅
-  useEffect(() => {
+  // 新增消息时贴底；流式增量只在本就接近底部时跟随，避免打断向上翻阅。
+  // 首次填充（打开会话/欢迎语）直接跳到底部，避免整屏消息平滑“扫”过去。
+  useIsomorphicLayoutEffect(() => {
     if (messages.length !== prevMessageCountRef.current) {
       prevMessageCountRef.current = messages.length;
-      scrollToBottom();
+      const jump = jumpToBottomRef.current;
+      jumpToBottomRef.current = false;
+      scrollToBottom(jump ? "auto" : "smooth");
     } else {
       scrollIfNearBottom();
     }
@@ -645,8 +660,6 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
             </div>
           </div>
         )}
-
-        <div ref={messagesEndRef} />
       </div>
 
       {/* 拖拽文件浮层 */}

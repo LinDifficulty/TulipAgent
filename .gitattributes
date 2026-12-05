@@ -1,0 +1,2 @@
+# 确保 shell 脚本在任何平台检出时都是 LF，否则 Linux 上会报 $'\r': command not found
+*.sh text eol=lf

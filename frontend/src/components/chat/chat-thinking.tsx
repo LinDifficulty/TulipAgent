@@ -22,37 +22,37 @@ function formatDuration(ms: number): string {
   return `${Math.round(seconds)} 秒`;
 }
 
-function PulsingDots() {
-  return (
-    <span className="inline-flex items-center gap-1 ml-1 align-middle">
-      {[0, 1, 2].map((index) => (
-        <span
-          key={index}
-          className="inline-block h-1 w-1 rounded-full bg-muted-foreground/60"
-          style={{
-            animation: `typing-pulse 1.4s ease-in-out ${index * 0.2}s infinite`,
-          }}
-        />
-      ))}
-    </span>
-  );
-}
-
 /**
  * DeepSeek 风格的思考过程面板：
- * - 思考中默认展开，灰色显示模型推理与 agent 的工具调用/结果；
- * - 答案开始输出后自动收起，只保留一行「已深度思考（用时 X 秒）」，
- *   点击可以重新展开查看完整思考过程；
+ * - 默认收起：思考中显示「正在思考 X 秒」并实时计时，
+ *   答案开始后显示「已深度思考（用时 X 秒）」；
+ * - 点击可展开查看完整过程，展开后仍会跟随最新内容自动滚动；
  * - 用户手动展开/收起后，不再自动改变状态。
  */
 export function ChatThinking({ text, phase, thinkingMs }: ChatThinkingProps) {
-  // null = 跟随阶段自动展开/收起；true/false = 用户手动指定
+  // null = 默认收起；true/false = 用户手动指定
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  // 思考中的实时计时（服务端 thinkingMs 要等答案开始才返回）
+  const [elapsedMs, setElapsedMs] = useState(0);
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const isThinking = phase === "thinking";
-  const collapsed = manualOpen === null ? !isThinking : !manualOpen;
+  const collapsed = manualOpen !== true;
   const hasText = text.trim().length > 0;
+
+  // 每次进入思考阶段（含工具调用后重新计时）都从 0 开始计时
+  useEffect(() => {
+    if (!isThinking) {
+      setElapsedMs(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setElapsedMs(0);
+    const timer = window.setInterval(() => {
+      setElapsedMs(Date.now() - startedAt);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isThinking]);
 
   // 思考过程始终展示最新内容：面板展开时把内部滚动条保持在最下方
   useEffect(() => {
@@ -63,7 +63,7 @@ export function ChatThinking({ text, phase, thinkingMs }: ChatThinkingProps) {
   }, [text, collapsed, phase]);
 
   const label = isThinking
-    ? "正在思考"
+    ? `正在思考 ${Math.max(1, Math.floor(elapsedMs / 1000))} 秒`
     : thinkingMs !== undefined
       ? `已深度思考（用时 ${formatDuration(thinkingMs)}）`
       : "已深度思考";
@@ -93,7 +93,6 @@ export function ChatThinking({ text, phase, thinkingMs }: ChatThinkingProps) {
           )}
         />
         <span>{label}</span>
-        {isThinking && !hasText && <PulsingDots />}
       </button>
 
       {!collapsed && (

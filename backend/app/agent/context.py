@@ -10,3 +10,8 @@ current_is_admin: ContextVar[bool] = ContextVar("current_is_admin", default=Fals
 current_generated_files: ContextVar[list | None] = ContextVar(
     "current_generated_files", default=None
 )
+
+# 本条用户消息携带的附件 id（chat router 设置；rental_tool 的 scan_meter 默认读取它们）
+current_attachment_ids: ContextVar[tuple[int, ...]] = ContextVar(
+    "current_attachment_ids", default=()
+)

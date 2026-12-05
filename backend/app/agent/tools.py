@@ -11,10 +11,9 @@
 所有工具都经过 _guard_tool：参数/日期格式错误会返回中文提示，
 不会因为一次坏参数让整轮对话失败。
 """
-import calendar
 import functools
 import json
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, time, timedelta, timezone
 from typing import Literal, Optional
 
 from langchain_core.tools import tool
@@ -29,9 +28,18 @@ from ..models.rental import MeterReading
 from ..models.task import Task
 from ..models.shopping import ShoppingItem
 from ..models.account import Account
+from ..models.chat_attachment import ChatAttachment
 from ..services.package_service import detect_carrier, refresh_package_status
 from ..services.rental_service import compute_monthly_breakdown
-from ..services import menu_service
+from ..services.meter_scan_service import (
+    METER_LABELS,
+    METER_TYPES,
+    METER_UNITS,
+    MIN_SAVE_CONFIDENCE,
+    MeterCandidate,
+    scan_meter_images,
+)
+from ..services import menu_service, photo_scan_service
 from ..services.menu_service import (
     CATEGORY_LABELS,
     creator_group_id,
@@ -51,7 +59,19 @@ from ..sharing_utils import (
     shared_with_from_json,
     shared_with_to_json,
 )
-from .context import current_account_id, current_group_id, current_is_admin
+from ..utils.lunar import (
+    Countdown,
+    anniversary_countdown,
+    lunar_date_info,
+    lunar_month_day_label,
+    lunar_to_solar,
+)
+from .context import (
+    current_account_id,
+    current_attachment_ids,
+    current_group_id,
+    current_is_admin,
+)
 from .file_tools import file_tool
 from .memory_utils import (
     FALLBACK_MEMORY_COUNT,
@@ -165,6 +185,169 @@ def _normalize_limit(limit: Optional[int], default: int, maximum: int = 200) -> 
     if limit is None:
         return default
     return max(1, min(int(limit), maximum))
+
+
+# ==================== 拍照录入公共逻辑 ====================
+
+MAX_PHOTO_ATTACHMENTS = 6
+
+
+def _photo_text(value) -> Optional[str]:
+    """视觉模型返回的字段转成非空字符串"""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if text.lower() in {"null", "none", "n/a", "na", "无"}:
+        return None
+    return text or None
+
+
+def _photo_date(value) -> Optional[date]:
+    """解析视觉模型返回的日期，兼容中文日期和只有月日的情况"""
+    text = _photo_text(value)
+    if not text:
+        return None
+
+    normalized = (
+        text.replace("年", "-")
+        .replace("月", "-")
+        .replace("日", "")
+        .replace("/", "-")
+        .replace(".", "-")
+        .replace("T", " ")
+    )
+    normalized = " ".join(normalized.split())
+
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+        "%m-%d",
+    ):
+        try:
+            parsed = datetime.strptime(normalized, fmt)
+        except ValueError:
+            continue
+        if fmt == "%m-%d":
+            today = _today_shanghai()
+            candidate = date(today.year, parsed.month, parsed.day)
+            # 只有月日且已过去超过半年时，按明年处理
+            if (candidate - today).days < -180:
+                candidate = date(today.year + 1, parsed.month, parsed.day)
+            return candidate
+        return parsed.date()
+    return None
+
+
+def _photo_time(value) -> Optional[time]:
+    """解析视觉模型返回的时间（HH:MM），也兼容完整的日期时间字符串"""
+    text = _photo_text(value)
+    if not text:
+        return None
+    text = text.replace("：", ":").replace("点", ":").replace("分", "").strip()
+    if "T" in text:
+        text = text.split("T")[-1]
+    elif " " in text:
+        text = text.split(" ")[-1]
+    for fmt in ("%H:%M:%S", "%H:%M", "%H"):
+        try:
+            return datetime.strptime(text, fmt).time()
+        except ValueError:
+            continue
+    return None
+
+
+def _photo_priority(value) -> str:
+    """把识别出的优先级归一化，无法识别时用 medium"""
+    text = (_photo_text(value) or "").lower()
+    mapping = {
+        "high": "high",
+        "高": "high",
+        "medium": "medium",
+        "中": "medium",
+        "low": "low",
+        "低": "low",
+    }
+    return mapping.get(text, "medium")
+
+
+async def _load_photo_images(
+    account_id: str,
+    attachment_ids: Optional[str],
+) -> tuple[list[ChatAttachment], list[str], bool, Optional[str]]:
+    """加载并校验照片附件。
+
+    返回 (图片附件, 被忽略的非图片文件名, 是否因超限被截断, 错误信息)。
+    不传 attachment_ids 时使用本条消息上传的全部附件。
+    """
+    if not str(account_id).isdigit():
+        return [], [], False, "无法确定当前用户，照片识别已取消"
+
+    ids = _parse_attachment_id_list(attachment_ids)
+    if not ids:
+        ids = list(current_attachment_ids.get() or ())
+    if not ids:
+        return [], [], False, "没有找到可识别的照片。请先上传照片，再让我记录。"
+
+    too_many = len(ids) > MAX_PHOTO_ATTACHMENTS
+    ids = ids[:MAX_PHOTO_ATTACHMENTS]
+
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(ChatAttachment).where(
+                ChatAttachment.id.in_(ids),
+                ChatAttachment.account_id == int(account_id),
+            )
+        )
+        found = {att.id: att for att in result.scalars().all()}
+
+    attachments = [found[i] for i in ids if i in found]
+    if not attachments:
+        return [], [], too_many, "没有找到这些照片，或照片不属于当前账号"
+
+    images = [
+        att
+        for att in attachments
+        if (att.kind or "").strip().lower() == "image"
+        or (att.mime_type or "").strip().lower().startswith("image/")
+    ]
+    ignored = [att.filename for att in attachments if att not in images]
+    if not images:
+        return [], ignored, too_many, "上传的附件不是图片，请上传清晰的照片"
+    return images, ignored, too_many, None
+
+
+async def _scan_domain_photos(
+    account_id: str,
+    attachment_ids: Optional[str],
+    *,
+    schema: str,
+    rules: str,
+    records_key: str,
+) -> tuple[list[dict], list[str], Optional[str]]:
+    """加载照片并按领域结构识别，返回 (记录, 警告, 错误)"""
+    images, ignored, too_many, error = await _load_photo_images(
+        account_id, attachment_ids
+    )
+
+    warnings: list[str] = []
+    if ignored:
+        warnings.append("已忽略非图片附件：" + "、".join(ignored))
+    if too_many:
+        warnings.append(
+            f"一次最多识别 {MAX_PHOTO_ATTACHMENTS} 张照片，多余的照片已忽略"
+        )
+    if error:
+        return [], warnings, error
+
+    batch = await photo_scan_service.scan_photo_records(
+        images,
+        schema=schema,
+        rules=rules,
+        records_key=records_key,
+    )
+    warnings.extend(batch.errors)
+    return batch.records, warnings, None
 
 
 def _check_readings(electricity: Optional[float], cold: Optional[float], hot: Optional[float]) -> None:
@@ -291,8 +474,9 @@ def _sharing_label(item) -> str:
 # ==================== 日程 ====================
 
 class ScheduleToolInput(BaseModel):
-    """日程管理参数。action: create 创建 / list 查询 / update 编辑 / delete 删除"""
-    action: Literal["create", "list", "update", "delete"] = Field(description="操作类型")
+    """日程管理参数。action: scan 拍照录入 / create 创建 / list 查询 / update 编辑 / delete 删除"""
+    action: Literal["scan", "create", "list", "update", "delete"] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     event_id: Optional[int] = Field(None, description="事件ID（update/delete 时必填）")
     title: Optional[str] = Field(None, description="事件标题（create 时必填）")
     start_time: Optional[str] = Field(None, description="开始时间，格式：YYYY-MM-DD HH:MM（create 时必填）")
@@ -311,6 +495,7 @@ class ScheduleToolInput(BaseModel):
 @_guard_tool
 async def schedule_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     event_id: Optional[int] = None,
     title: Optional[str] = None,
     start_time: Optional[str] = None,
@@ -324,12 +509,111 @@ async def schedule_tool(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ) -> str:
-    """日程事件管理。action 可选值：create（创建）/ list（查询）/ update（编辑）/ delete（删除）。"""
+    """日程事件管理。action 可选值：scan（从门票/邀请函/预约单/课程表照片识别并创建）/ create（创建）/ list（查询）/ update（编辑）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_choice(
         repeat_rule, ("none", "daily", "weekly", "monthly", "yearly"), "重复规则"
     )
+
+    if action == "scan":
+        _check_scope(scope)
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.EVENT_PHOTO_SCHEMA,
+            rules=photo_scan_service.EVENT_PHOTO_RULES,
+            records_key="events",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到日程信息。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        async with async_session_factory() as session:
+            shared_with_json = await _resolve_shared_with(
+                session, shared_with, scope, group_id
+            )
+            for rec in records:
+                title = _photo_text(rec.get("title"))
+                event_date = _photo_date(rec.get("date"))
+                if not title or not event_date:
+                    skipped += 1
+                    continue
+
+                start_time_value = _photo_time(rec.get("start_time"))
+                all_day_flag = start_time_value is None
+                if start_time_value is not None:
+                    parsed_start = datetime.combine(event_date, start_time_value)
+                else:
+                    parsed_start = datetime.combine(event_date, time.min)
+
+                parsed_end = None
+                end_time_value = _photo_time(rec.get("end_time"))
+                if end_time_value is not None:
+                    candidate_end = datetime.combine(event_date, end_time_value)
+                    if candidate_end >= parsed_start:
+                        parsed_end = candidate_end
+
+                existing = await session.execute(
+                    select(Event.id).where(
+                        Event.title == title,
+                        Event.start_time == parsed_start,
+                        build_access_filter(Event, account_id, group_id),
+                    )
+                )
+                if existing.first() is not None:
+                    warnings.append(f"⚠️ 日程「{title}」已存在，已跳过")
+                    skipped += 1
+                    continue
+
+                location = _photo_text(rec.get("location"))
+                description = _photo_text(rec.get("description"))
+                if location:
+                    description = (
+                        f"地点：{location}"
+                        + (f"\n{description}" if description else "")
+                    )
+
+                event = Event(
+                    title=title[:200],
+                    description=description,
+                    start_time=parsed_start,
+                    end_time=parsed_end,
+                    all_day=all_day_flag,
+                    remind_before=30,
+                    repeat_rule="none",
+                    scope=scope if scope is not None else "shared",
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=(
+                        group_id
+                        if (scope in (None, "shared") and not shared_with_json)
+                        else None
+                    ),
+                )
+                session.add(event)
+                await session.flush()
+                added.append(
+                    f"  📅 [{event.id}] {title} — "
+                    f"{parsed_start.strftime('%Y-%m-%d %H:%M')}"
+                    f"{'（全天）' if all_day_flag else ''}"
+                )
+            await session.commit()
+
+        if not added:
+            lines = ["📷 没有识别到可录入的日程。", *warnings]
+            if skipped:
+                lines.append("照片里的日期或标题不完整，可以让主人确认后手动添加。")
+            return "\n".join(lines)
+
+        lines = [f"📷 已从照片录入 {len(added)} 个日程：", *added, *warnings]
+        if skipped:
+            lines.append(f"另有 {skipped} 条信息不完整，已跳过。")
+        lines.append("如需修改，可用 schedule_tool 的 update。")
+        return "\n".join(lines)
 
     if action == "create":
         if not title or not start_time:
@@ -510,8 +794,9 @@ async def schedule_tool(
 # ==================== 待办 ====================
 
 class TodoToolInput(BaseModel):
-    """待办管理参数。action: add 添加 / list 查询 / update 编辑 / complete 完成 / restore 恢复 / delete 删除"""
-    action: Literal["add", "list", "update", "complete", "restore", "delete"] = Field(description="操作类型")
+    """待办管理参数。action: scan 拍照录入 / add 添加 / list 查询 / update 编辑 / complete 完成 / restore 恢复 / delete 删除"""
+    action: Literal["scan", "add", "list", "update", "complete", "restore", "delete"] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     todo_id: Optional[int] = Field(None, description="待办ID（update/complete/restore/delete 时必填）")
     title: Optional[str] = Field(None, description="事项标题（add 时必填）")
     description: Optional[str] = Field(None, description="描述（可选）")
@@ -526,6 +811,7 @@ class TodoToolInput(BaseModel):
 @_guard_tool
 async def todo_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     todo_id: Optional[int] = None,
     title: Optional[str] = None,
     description: Optional[str] = None,
@@ -535,11 +821,82 @@ async def todo_tool(
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """待办事项管理。action 可选值：add（添加）/ list（查询）/ update（编辑）/ complete（完成）/ restore（恢复未完成）/ delete（删除）。"""
+    """待办事项管理。action 可选值：scan（从待办清单/便签照片识别并添加）/ add（添加）/ list（查询）/ update（编辑）/ complete（完成）/ restore（恢复未完成）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_choice(priority, PRIORITIES, "优先级")
     _check_scope(scope)
+
+    if action == "scan":
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.TODO_PHOTO_SCHEMA,
+            rules=photo_scan_service.TODO_PHOTO_RULES,
+            records_key="todos",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到待办事项。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        async with async_session_factory() as session:
+            existing_result = await session.execute(
+                select(Todo.title).where(
+                    Todo.completed == False,
+                    Todo.deleted == False,
+                    build_access_filter(Todo, account_id, group_id),
+                )
+            )
+            existing_titles = {
+                (title or "").strip().lower()
+                for title in existing_result.scalars().all()
+            }
+            shared_with_json = await _resolve_shared_with(
+                session, shared_with, scope, group_id
+            )
+            for rec in records:
+                title = _photo_text(rec.get("title"))
+                if not title:
+                    skipped += 1
+                    continue
+                key = title.strip().lower()
+                if key in existing_titles:
+                    warnings.append(f"⚠️ 待办「{title}」已在清单中，已跳过")
+                    skipped += 1
+                    continue
+
+                todo = Todo(
+                    title=title[:200],
+                    description=_photo_text(rec.get("description")),
+                    due_date=_photo_date(rec.get("due_date")),
+                    priority=_photo_priority(rec.get("priority")),
+                    scope=scope if scope is not None else "shared",
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=(
+                        group_id
+                        if (scope in (None, "shared") and not shared_with_json)
+                        else None
+                    ),
+                )
+                session.add(todo)
+                await session.flush()
+                existing_titles.add(key)
+                due = f"（截止 {todo.due_date}）" if todo.due_date else ""
+                added.append(f"  ✅ [{todo.id}] {todo.title}{due}")
+            await session.commit()
+
+        if not added:
+            lines = ["📷 没有识别到可添加的待办。", *warnings]
+            return "\n".join(lines)
+
+        lines = [f"📷 已从照片添加 {len(added)} 个待办：", *added, *warnings]
+        if skipped:
+            lines.append(f"另有 {skipped} 条重复或信息不完整，已跳过。")
+        return "\n".join(lines)
 
     if action == "add":
         if not title:
@@ -691,8 +1048,9 @@ async def todo_tool(
 # ==================== 快递 ====================
 
 class PackageToolInput(BaseModel):
-    """快递管理参数。action: add 添加 / list 查询 / detail 详情 / refresh 刷新 / update 修改 / delete 删除"""
-    action: Literal["add", "list", "detail", "refresh", "update", "delete"] = Field(description="操作类型")
+    """快递管理参数。action: scan 拍照录入 / add 添加 / list 查询 / detail 详情 / refresh 刷新 / update 修改 / delete 删除"""
+    action: Literal["scan", "add", "list", "detail", "refresh", "update", "delete"] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     package_id: Optional[int] = Field(None, description="快递ID（detail/refresh/update/delete 时必填）")
     tracking_number: Optional[str] = Field(None, description="快递单号（add 时必填）")
     item_name: Optional[str] = Field(None, description="物品名称/描述（add 时必填）")
@@ -706,6 +1064,7 @@ class PackageToolInput(BaseModel):
 @_guard_tool
 async def package_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     package_id: Optional[int] = None,
     tracking_number: Optional[str] = None,
     item_name: Optional[str] = None,
@@ -714,10 +1073,121 @@ async def package_tool(
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """快递包裹管理。action 可选值：add（添加并自动识别快递公司、查询状态）/ list（查询）/ detail（查看详情和物流轨迹）/ refresh（手动刷新状态）/ update（修改记录）/ delete（删除）。"""
+    """快递包裹管理。action 可选值：scan（从快递面单/取件通知照片识别并添加）/ add（添加并自动识别快递公司、查询状态）/ list（查询）/ detail（查看详情和物流轨迹）/ refresh（手动刷新状态）/ update（修改记录）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_scope(scope)
+
+    if action == "scan":
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.PACKAGE_PHOTO_SCHEMA,
+            rules=photo_scan_service.PACKAGE_PHOTO_RULES,
+            records_key="packages",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到快递面单信息。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        defaulted_names = 0
+        async with async_session_factory() as session:
+            shared_with_json = await _resolve_shared_with(
+                session, shared_with, scope, group_id
+            )
+            for rec in records:
+                raw_number = _photo_text(rec.get("tracking_number"))
+                if not raw_number:
+                    skipped += 1
+                    continue
+                tracking_number = "".join(
+                    ch for ch in raw_number if ch.isascii() and ch.isalnum()
+                )
+                if not (6 <= len(tracking_number) <= 40):
+                    warnings.append(
+                        f"⚠️ 单号「{raw_number}」格式不完整，已跳过"
+                    )
+                    skipped += 1
+                    continue
+
+                existing = await session.execute(
+                    select(Package).where(
+                        Package.tracking_number == tracking_number
+                    )
+                )
+                if existing.scalar_one_or_none():
+                    warnings.append(
+                        f"⚠️ 快递单号 {tracking_number} 已存在，已跳过"
+                    )
+                    skipped += 1
+                    continue
+
+                item_name = _photo_text(rec.get("item_name"))
+                if not item_name:
+                    item_name = "快递"
+                    defaulted_names += 1
+                item_name = item_name[:200]
+
+                phone = _photo_text(rec.get("phone"))
+                if phone:
+                    phone = phone.replace(" ", "").replace("-", "")
+                if not phone or len(phone) != 11 or not phone.isdigit() or not phone.startswith("1"):
+                    phone = None
+                if not phone and account_id.isdigit():
+                    account = await session.get(Account, int(account_id))
+                    if account and account.phone:
+                        phone = account.phone
+
+                carrier_code, carrier_name = await detect_carrier(tracking_number)
+                carrier_hint = _photo_text(rec.get("carrier"))
+                if carrier_hint and carrier_code in (None, "", "unknown"):
+                    carrier_name = carrier_hint
+                tracking_data = await refresh_package_status(
+                    carrier_code, tracking_number, phone
+                )
+                package = Package(
+                    tracking_number=tracking_number,
+                    item_name=item_name,
+                    phone=phone,
+                    carrier_code=carrier_code,
+                    carrier_name=carrier_name,
+                    status=tracking_data["status"],
+                    last_update=tracking_data["last_update"],
+                    tracking_info=json.dumps(
+                        tracking_data["tracking_info"], ensure_ascii=False
+                    ),
+                    scope=scope if scope is not None else "shared",
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=(
+                        group_id
+                        if (scope in (None, "shared") and not shared_with_json)
+                        else None
+                    ),
+                )
+                session.add(package)
+                await session.flush()
+                added.append(
+                    f"  📦 [{package.id}] {item_name} - {tracking_number}"
+                    f"（{carrier_name}，{tracking_data['status']}）"
+                )
+            await session.commit()
+
+        if not added:
+            lines = ["📷 没有识别到可添加的快递。", *warnings]
+            return "\n".join(lines)
+
+        lines = [f"📷 已从照片录入 {len(added)} 个快递：", *added, *warnings]
+        if skipped:
+            lines.append(f"另有 {skipped} 个重复或信息不完整，已跳过。")
+        if defaulted_names:
+            lines.append(
+                f"其中 {defaulted_names} 个没识别出物品名，已用「快递」占位，可用 update 补充。"
+            )
+        return "\n".join(lines)
 
     if action == "add":
         if not tracking_number or not item_name:
@@ -967,92 +1437,235 @@ async def package_tool(
 # ==================== 纪念日 ====================
 
 class AnniversaryToolInput(BaseModel):
-    """纪念日管理参数。action: add 添加 / list 查询 / update 编辑 / delete 删除"""
-    action: Literal["add", "list", "update", "delete"] = Field(description="操作类型")
+    """纪念日管理参数。action: scan 拍照录入 / add 添加 / list 查询 / update 编辑 / delete 删除"""
+    action: Literal["scan", "add", "list", "update", "delete"] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     anniversary_id: Optional[int] = Field(None, description="纪念日ID（update/delete 时必填）")
     title: Optional[str] = Field(None, description="纪念日名称（add 时必填）")
-    date: Optional[str] = Field(None, description="日期，格式：YYYY-MM-DD（add 时必填）。农历纪念日必须填写该农历日期对应的公历日期；无法确定时先向主人确认，不要猜")
+    date: Optional[str] = Field(None, description="公历日期，格式 YYYY-MM-DD（add 时可用 lunar_year/lunar_month/lunar_day 代替）")
     description: Optional[str] = Field(None, description="描述（可选）")
     repeat_rule: Optional[str] = Field(None, description="重复规则（yearly 每年 / monthly 每月 / none 不重复，默认yearly）")
-    calendar_type: Optional[str] = Field(None, description="日历类型（solar 公历 / lunar 农历，默认solar）")
+    calendar_type: Optional[str] = Field(None, description="日历类型（solar 公历 / lunar 农历，默认solar；提供 lunar_month 时自动按农历处理）")
+    lunar_year: Optional[int] = Field(None, description="农历年份（可选）。不填时取 date 所在农历年；不重复的农历纪念日建议填写")
+    lunar_month: Optional[int] = Field(None, description="农历月份 1-12，闰月用负数（如 -6 表示闰六月）。与 lunar_day 同时提供时由工具换算公历，无需自行换算")
+    lunar_day: Optional[int] = Field(None, description="农历日 1-30，需与 lunar_month 同时提供")
     scope: Optional[str] = Field(None, description="可见范围（personal: 仅自己可见, shared: 共享，默认shared）")
     shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选，仅scope=shared时生效）")
 
 
-def _anniversary_countdown(item: Anniversary, today: date) -> str:
-    """纪念日倒计时文案。
+def _resolve_anniversary_date(
+    *,
+    date_value: Optional[str],
+    calendar_type: str,
+    lunar_year: Optional[int],
+    lunar_month: Optional[int],
+    lunar_day: Optional[int],
+    anchor_date: Optional[date] = None,
+) -> tuple[date, str]:
+    """把公历 date 或农历年月日解析成数据库里统一存储的公历日期。
 
-    农历纪念日存的是对应公历日期；后端没有农历历法库，无法换算月日，
-    因此仅对「不重复」的农历日期按存储日期计算，其余引导到纪念日页面。
+    Returns:
+        (公历日期, 需要附在回复里的提示；无提示时为空字符串)
     """
-    d = item.date
-    if item.repeat_rule == "none":
-        days = (d - today).days
-        if days == 0:
-            return "就是今天"
-        return f"还有{days}天" if days > 0 else f"已过{-days}天"
+    has_month = lunar_month is not None
+    has_day = lunar_day is not None
+    if has_month != has_day:
+        raise ValueError("lunar_month 和 lunar_day 需要同时提供")
+    if lunar_year is not None and not has_month:
+        raise ValueError("lunar_year 需要与 lunar_month/lunar_day 一起使用")
 
-    if item.calendar_type == "lunar":
-        return "农历纪念日，具体农历日期与倒数请到纪念日页面查看"
+    if not has_month:
+        if not date_value:
+            raise ValueError("需要提供 date，或提供 lunar_year/lunar_month/lunar_day")
+        return _parse_date(date_value, "纪念日日期"), ""
 
-    if item.repeat_rule == "monthly":
-        def month_day(year: int, month: int) -> date:
-            last_day = calendar.monthrange(year, month)[1]
-            return date(year, month, min(d.day, last_day))
+    if calendar_type != "lunar":
+        raise ValueError("lunar_month/lunar_day 仅用于农历纪念日，请同时传 calendar_type='lunar'")
+    if not 1 <= abs(lunar_month) <= 12:
+        raise ValueError("农历月份应为 1-12，闰月用负数表示（如 -6 表示闰六月）")
+    if not 1 <= lunar_day <= 30:
+        raise ValueError("农历日应在 1-30 之间")
 
-        next_date = month_day(today.year, today.month)
-        if next_date < today:
-            if today.month == 12:
-                next_date = month_day(today.year + 1, 1)
-            else:
-                next_date = month_day(today.year, today.month + 1)
-    else:
-        # 每年：处理闰年 2 月 29 日在平年落到 2 月 28 日
-        try:
-            next_date = d.replace(year=today.year)
-        except ValueError:
-            next_date = d.replace(year=today.year, day=28)
-        if next_date < today:
-            try:
-                next_date = d.replace(year=today.year + 1)
-            except ValueError:
-                next_date = d.replace(year=today.year + 1, day=28)
+    target_year = lunar_year
+    if target_year is None:
+        if date_value:
+            anchor = _parse_date(date_value, "纪念日日期")
+        else:
+            anchor = anchor_date or _today_shanghai()
+        target_year = lunar_date_info(anchor).year
 
-    days = (next_date - today).days
-    return "就是今天" if days == 0 else f"还有{days}天"
+    stored_date, actual, fallback = lunar_to_solar(target_year, lunar_month, lunar_day)
+    notes: list[str] = []
+    if fallback:
+        notes.append(
+            f"{target_year}年没有{lunar_month_day_label(lunar_month, lunar_day)}，"
+            f"已按{actual.label}计算"
+        )
+    if actual.day != lunar_day:
+        notes.append(
+            f"{target_year}年该农历月只有{actual.day}天，已按月末计算"
+        )
+    note = f"（{'；'.join(notes)}）" if notes else ""
+    return stored_date, note
+
+
+def _format_anniversary_date(stored_date: date, calendar_type: str) -> str:
+    """纪念日存储日期的展示文案。"""
+    if calendar_type == "lunar":
+        return (
+            f"农历{lunar_date_info(stored_date).label}"
+            f"（对应公历 {stored_date.isoformat()}）"
+        )
+    return stored_date.isoformat()
+
+
+def _format_anniversary_next(
+    countdown: Countdown,
+    calendar_type: str,
+    repeat_rule: str,
+) -> str:
+    """倒计时展示文案。"""
+    if repeat_rule == "none":
+        return countdown.label
+    text = f"下次 {countdown.next_date.isoformat()}，{countdown.label}"
+    if calendar_type == "lunar" and countdown.lunar_label:
+        fallback = "，该年无闰月" if countdown.leap_fallback else ""
+        text += f"（农历{countdown.lunar_label}{fallback}）"
+    return text
 
 
 @tool("anniversary_tool", args_schema=AnniversaryToolInput)
 @_guard_tool
 async def anniversary_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     anniversary_id: Optional[int] = None,
     title: Optional[str] = None,
     date: Optional[str] = None,
     description: Optional[str] = None,
     repeat_rule: Optional[str] = None,
     calendar_type: Optional[str] = None,
+    lunar_year: Optional[int] = None,
+    lunar_month: Optional[int] = None,
+    lunar_day: Optional[int] = None,
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """纪念日管理。action 可选值：add（添加）/ list（查询，含距离今天的天数）/ update（编辑）/ delete（删除）。"""
+    """纪念日管理。action 可选值：scan（从生日邀请/纪念日卡片照片识别并添加，只接受公历日期）/ add（添加）/ list（查询，含农历日期和倒计时）/ update（编辑）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_choice(repeat_rule, ("yearly", "monthly", "none"), "重复规则")
     _check_choice(calendar_type, ("solar", "lunar"), "日历类型")
     _check_scope(scope)
 
+    if action == "scan":
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.ANNIVERSARY_PHOTO_SCHEMA,
+            rules=photo_scan_service.ANNIVERSARY_PHOTO_RULES,
+            records_key="anniversaries",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到纪念日信息。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        async with async_session_factory() as session:
+            shared_with_json = await _resolve_shared_with(
+                session, shared_with, scope, group_id
+            )
+            for rec in records:
+                title = _photo_text(rec.get("title"))
+                parsed_date = _photo_date(rec.get("date"))
+                if not title:
+                    skipped += 1
+                    continue
+                if parsed_date is None:
+                    detail = _photo_text(rec.get("description"))
+                    notes = f"（图片信息：{detail}）" if detail else ""
+                    warnings.append(
+                        f"⚠️ 「{title}」没有明确的公历日期{notes}，未添加，请确认日期"
+                    )
+                    skipped += 1
+                    continue
+
+                repeat = (_photo_text(rec.get("repeat_rule")) or "yearly").lower()
+                if repeat not in ("yearly", "monthly", "none"):
+                    repeat = "yearly"
+
+                existing = await session.execute(
+                    select(Anniversary.id).where(
+                        Anniversary.title == title,
+                        Anniversary.date == parsed_date,
+                        build_access_filter(Anniversary, account_id, group_id),
+                    )
+                )
+                if existing.first() is not None:
+                    warnings.append(f"⚠️ 纪念日「{title}」已存在，已跳过")
+                    skipped += 1
+                    continue
+
+                anniversary = Anniversary(
+                    title=title[:200],
+                    description=_photo_text(rec.get("description")),
+                    date=parsed_date,
+                    repeat_rule=repeat,
+                    calendar_type="solar",
+                    scope=scope if scope is not None else "shared",
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=(
+                        group_id
+                        if (scope in (None, "shared") and not shared_with_json)
+                        else None
+                    ),
+                )
+                session.add(anniversary)
+                await session.flush()
+                repeat_label = {"yearly": "每年", "monthly": "每月"}.get(repeat, "")
+                added.append(
+                    f"  🎂 [{anniversary.id}] {title} — {parsed_date}"
+                    f"{'（' + repeat_label + '）' if repeat_label else ''}"
+                )
+            await session.commit()
+
+        if not added:
+            lines = ["📷 没有识别到可添加的纪念日。", *warnings]
+            return "\n".join(lines)
+
+        lines = [f"📷 已从照片录入 {len(added)} 个纪念日：", *added, *warnings]
+        if skipped:
+            lines.append(f"另有 {skipped} 条日期不明确或重复，已跳过。")
+        lines.append("如果图片上是农历日期，请告诉我对应的公历日期，我再用 add 记录。")
+        return "\n".join(lines)
+
     if action == "add":
-        if not title or not date:
-            return "❌ 添加纪念日需要 title 和 date 参数"
+        if not title:
+            return "❌ 添加纪念日需要 title 参数"
+        effective_calendar = (
+            calendar_type
+            if calendar_type is not None
+            else ("lunar" if lunar_month is not None else "solar")
+        )
+        effective_repeat = repeat_rule if repeat_rule is not None else "yearly"
+        stored_date, lunar_note = _resolve_anniversary_date(
+            date_value=date,
+            calendar_type=effective_calendar,
+            lunar_year=lunar_year,
+            lunar_month=lunar_month,
+            lunar_day=lunar_day,
+        )
         async with async_session_factory() as session:
             shared_with_json = await _resolve_shared_with(session, shared_with, scope, group_id)
             anniversary = Anniversary(
                 title=title,
                 description=description,
-                date=_parse_date(date, "纪念日日期"),
-                repeat_rule=repeat_rule if repeat_rule is not None else "yearly",
-                calendar_type=calendar_type if calendar_type is not None else "solar",
+                date=stored_date,
+                repeat_rule=effective_repeat,
+                calendar_type=effective_calendar,
                 scope=scope if scope is not None else "shared",
                 shared_with=shared_with_json,
                 created_by=account_id,
@@ -1060,14 +1673,14 @@ async def anniversary_tool(
             )
             session.add(anniversary)
             await session.commit()
-            lunar_note = (
-                "\n⚠️ 农历纪念日已保存对应公历日期；聊天暂不支持农历倒计时，具体农历日期和倒数请在纪念日页面查看"
-                if (calendar_type == "lunar")
-                else ""
+            countdown = anniversary_countdown(
+                stored_date, effective_calendar, effective_repeat, _today_shanghai()
             )
             return (
                 f"✅ 已添加纪念日「{anniversary.title}」[{anniversary.id}]，"
-                f"日期：{date}{lunar_note}"
+                f"日期：{_format_anniversary_date(stored_date, effective_calendar)}，"
+                f"{_format_anniversary_next(countdown, effective_calendar, effective_repeat)}"
+                f"{lunar_note}"
             )
 
     if action == "list":
@@ -1085,17 +1698,31 @@ async def anniversary_tool(
                 return "🎂 暂无纪念日"
 
             today = _today_shanghai()
+            rows = [
+                (
+                    a,
+                    anniversary_countdown(
+                        a.date, a.calendar_type, a.repeat_rule, today
+                    ),
+                )
+                for a in anniversaries
+            ]
+            # 最近要发生的排前面；已过且不再重复的排最后
+            rows.sort(
+                key=lambda row: (
+                    row[1].days < 0,
+                    max(row[1].days, 0),
+                    row[0].date,
+                )
+            )
+
             lines = ["🎂 纪念日列表："]
-            for a in anniversaries:
+            for a, countdown in rows:
                 repeat = {"yearly": "每年", "monthly": "每月"}.get(a.repeat_rule, "")
                 calendar_label = "农历" if a.calendar_type == "lunar" else ""
                 meta = " ".join(part for part in (calendar_label, repeat) if part)
                 meta_str = f" ({meta})" if meta else ""
-                date_label = (
-                    f"{a.date}（农历纪念日，此为对应公历日期）"
-                    if a.calendar_type == "lunar"
-                    else str(a.date)
-                )
+                date_label = _format_anniversary_date(a.date, a.calendar_type)
                 desc = ""
                 if a.description:
                     text = a.description.strip().replace("\n", " ")
@@ -1104,7 +1731,8 @@ async def anniversary_tool(
                     desc = f" — {text}"
                 lines.append(
                     f"  🎉 [{a.id}] {a.title} - {date_label}{meta_str} "
-                    f"{_anniversary_countdown(a, today)} · {_sharing_label(a)}{desc}"
+                    f"{_format_anniversary_next(countdown, a.calendar_type, a.repeat_rule)}"
+                    f" · {_sharing_label(a)}{desc}"
                 )
             return "\n".join(lines)
 
@@ -1119,23 +1747,51 @@ async def anniversary_tool(
             if not _can_modify(anniversary, account_id):
                 return "❌ 无权编辑此纪念日"
 
+            effective_calendar = (
+                calendar_type
+                if calendar_type is not None
+                else ("lunar" if lunar_month is not None else anniversary.calendar_type)
+            )
+            lunar_note = ""
+            if date is not None or lunar_month is not None or lunar_day is not None:
+                anniversary.date, lunar_note = _resolve_anniversary_date(
+                    date_value=date,
+                    calendar_type=effective_calendar,
+                    lunar_year=lunar_year,
+                    lunar_month=lunar_month,
+                    lunar_day=lunar_day,
+                    anchor_date=anniversary.date,
+                )
             if title is not None:
                 anniversary.title = title
-            if date is not None:
-                anniversary.date = _parse_date(date, "纪念日日期")
             if description is not None:
                 anniversary.description = description
             if repeat_rule is not None:
                 anniversary.repeat_rule = repeat_rule
-            if calendar_type is not None:
-                anniversary.calendar_type = calendar_type
+            if (
+                calendar_type is not None
+                or lunar_month is not None
+                or lunar_day is not None
+            ):
+                anniversary.calendar_type = effective_calendar
             await _apply_sharing_update(
                 session, anniversary, scope, shared_with, group_id, account_id
             )
 
             anniversary.updated_at = datetime.now(timezone.utc)
             await session.commit()
-            return f"✅ 已更新纪念日「{anniversary.title}」"
+            countdown = anniversary_countdown(
+                anniversary.date,
+                anniversary.calendar_type,
+                anniversary.repeat_rule,
+                _today_shanghai(),
+            )
+            return (
+                f"✅ 已更新纪念日「{anniversary.title}」，"
+                f"日期：{_format_anniversary_date(anniversary.date, anniversary.calendar_type)}，"
+                f"{_format_anniversary_next(countdown, anniversary.calendar_type, anniversary.repeat_rule)}"
+                f"{lunar_note}"
+            )
 
     if action == "delete":
         if anniversary_id is None:
@@ -1171,9 +1827,44 @@ def _parse_work_log_contents(raw: str) -> list[dict]:
     return [{"content": raw or ""}]
 
 
+async def _append_work_log_entry(
+    session: AsyncSession,
+    account_id: str,
+    target_date: date,
+    content: str,
+) -> tuple[WorkLog, int]:
+    """向指定日期的日志追加一条内容（同一天自动合并），返回 (日志, 内容序号)。"""
+    result = await session.execute(
+        select(WorkLog).where(
+            WorkLog.created_by == account_id,
+            WorkLog.log_date == target_date,
+        )
+    )
+    work_log = result.scalar_one_or_none()
+    now = datetime.now(timezone.utc)
+
+    if work_log:
+        contents = _parse_work_log_contents(work_log.content)
+        contents.append({"content": content, "added_at": now.isoformat()})
+        work_log.content = json.dumps(contents, ensure_ascii=False)
+        work_log.updated_at = now
+        return work_log, len(contents) - 1
+
+    contents = [{"content": content, "added_at": now.isoformat()}]
+    work_log = WorkLog(
+        content=json.dumps(contents, ensure_ascii=False),
+        log_date=target_date,
+        created_by=account_id,
+        group_id=None,
+    )
+    session.add(work_log)
+    return work_log, 0
+
+
 class WorkLogToolInput(BaseModel):
-    """工作日志参数。action: add 记录 / list 查询 / update 修改 / delete 删除 / summarize 汇总"""
-    action: Literal["add", "list", "update", "delete", "summarize"] = Field(description="操作类型")
+    """工作日志参数。action: scan 拍照录入 / add 记录 / list 查询 / update 修改 / delete 删除 / summarize 汇总"""
+    action: Literal["scan", "add", "list", "update", "delete", "summarize"] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     content: Optional[str] = Field(None, description="工作内容描述（add 时新增；update 配合 content_index 修改某一条）")
     log_date: Optional[str] = Field(None, description="日志日期，格式：YYYY-MM-DD（add 用，默认今天；update 可改日期）")
     log_id: Optional[int] = Field(None, description="日志ID（update/delete 时必填，可从 list 获取）")
@@ -1193,6 +1884,7 @@ class WorkLogToolInput(BaseModel):
 @_guard_tool
 async def work_log_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     content: Optional[str] = None,
     log_date: Optional[str] = None,
     log_id: Optional[int] = None,
@@ -1207,54 +1899,81 @@ async def work_log_tool(
     year: Optional[int] = None,
     month: Optional[int] = None,
 ) -> str:
-    """工作日志管理（个人专属）。action 可选值：add（记录，同一天自动合并）/ list（查询，输出日志ID和内容序号）/ update（修改单条内容、总结、标签或日期）/ delete（删除单条内容或整条日志）/ summarize（周/月工作总结）。"""
+    """工作日志管理（个人专属）。action 可选值：scan（从白板/会议记录/日报照片识别并记录）/ add（记录，同一天自动合并）/ list（查询，输出日志ID和内容序号）/ update（修改单条内容、总结、标签或日期）/ delete（删除单条内容或整条日志）/ summarize（周/月工作总结）。"""
     account_id = _account_id()
     _check_choice(period, ("week", "month"), "总结周期")
+
+    if action == "scan":
+        target_date = _parse_date(log_date, "日志日期") if log_date else _today_shanghai()
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.WORK_LOG_PHOTO_SCHEMA,
+            rules=photo_scan_service.WORK_LOG_PHOTO_RULES,
+            records_key="entries",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到工作内容。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        work_log = None
+        async with async_session_factory() as session:
+            query = select(WorkLog).where(
+                WorkLog.created_by == account_id,
+                WorkLog.log_date == target_date,
+            )
+            existing_log = (await session.execute(query)).scalar_one_or_none()
+            existing_contents = set()
+            if existing_log:
+                existing_contents = {
+                    (item.get("content") or "").strip()
+                    for item in _parse_work_log_contents(existing_log.content)
+                }
+
+            for rec in records:
+                entry = _photo_text(rec.get("content"))
+                if not entry:
+                    skipped += 1
+                    continue
+                if entry in existing_contents:
+                    warnings.append(
+                        f"⚠️ 内容「{entry[:20]}」已在当天日志中，已跳过"
+                    )
+                    skipped += 1
+                    continue
+                work_log, _ = await _append_work_log_entry(
+                    session, account_id, target_date, entry
+                )
+                existing_contents.add(entry)
+                added.append(f"  • {entry[:80]}")
+            await session.commit()
+            work_log_id = work_log.id if (added and work_log) else None
+
+        if not added:
+            return "\n".join(["📷 没有识别到可记录的工作内容。", *warnings])
+
+        lines = [
+            f"📷 已从照片记录 {len(added)} 条工作内容到 {target_date}"
+            f"（日志ID {work_log_id}）：",
+            *added,
+            *warnings,
+        ]
+        if skipped:
+            lines.append(f"另有 {skipped} 条重复或信息不完整，已跳过。")
+        return "\n".join(lines)
 
     if action == "add":
         if not content:
             return "❌ add 操作需要 content 参数"
         target_date = _parse_date(log_date, "日志日期") if log_date else _today_shanghai()
-        now = datetime.now(timezone.utc)
 
         async with async_session_factory() as session:
-            # 查询当天的日志
-            query = select(WorkLog).where(
-                WorkLog.created_by == account_id,
-                WorkLog.log_date == target_date,
+            work_log, new_index = await _append_work_log_entry(
+                session, account_id, target_date, content
             )
-            result = await session.execute(query)
-            work_log = result.scalar_one_or_none()
-
-            if work_log:
-                # 追加内容到现有日志
-                try:
-                    contents = json.loads(work_log.content)
-                except (json.JSONDecodeError, TypeError):
-                    contents = [{"content": work_log.content, "added_at": work_log.created_at.isoformat()}]
-
-                contents.append({
-                    "content": content,
-                    "added_at": now.isoformat(),
-                })
-                work_log.content = json.dumps(contents, ensure_ascii=False)
-                work_log.updated_at = now
-                new_index = len(contents) - 1
-            else:
-                # 创建新的日志
-                contents = [{
-                    "content": content,
-                    "added_at": now.isoformat(),
-                }]
-                work_log = WorkLog(
-                    content=json.dumps(contents, ensure_ascii=False),
-                    log_date=target_date,
-                    created_by=account_id,
-                    group_id=None,
-                )
-                session.add(work_log)
-                new_index = 0
-
             await session.commit()
             await session.refresh(work_log)
             return (
@@ -1477,8 +2196,9 @@ async def work_log_tool(
 # ==================== 工作任务 ====================
 
 class TaskToolInput(BaseModel):
-    """工作任务参数。action: create 创建 / list 查询 / get 详情 / update 编辑 / delete 删除 / archive 归档 / restore 恢复"""
-    action: Literal["create", "list", "get", "update", "delete", "archive", "restore"] = Field(description="操作类型")
+    """工作任务参数。action: scan 拍照录入 / create 创建 / list 查询 / get 详情 / update 编辑 / delete 删除 / archive 归档 / restore 恢复"""
+    action: Literal["scan", "create", "list", "get", "update", "delete", "archive", "restore"] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     task_id: Optional[int] = Field(None, description="任务ID（get/update/delete/archive/restore 时必填）")
     content: Optional[str] = Field(None, description="任务内容描述（create 时必填）")
     start_date: Optional[str] = Field(None, description="开始日期，格式：YYYY-MM-DD（create/update 用，create 默认今天）")
@@ -1495,6 +2215,7 @@ class TaskToolInput(BaseModel):
 @_guard_tool
 async def task_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     task_id: Optional[int] = None,
     content: Optional[str] = None,
     start_date: Optional[str] = None,
@@ -1506,13 +2227,95 @@ async def task_tool(
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """工作任务管理，跟踪工作项的起止时间和进度。action 可选值：create（创建）/ list（查询）/ get（查看详情）/ update（编辑）/ delete（删除）/ archive（归档）/ restore（恢复）。"""
+    """工作任务管理，跟踪工作项的起止时间和进度。action 可选值：scan（从任务看板/工单/排期表照片识别并创建）/ create（创建）/ list（查询）/ get（查看详情）/ update（编辑）/ delete（删除）/ archive（归档）/ restore（恢复）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_choice(priority, PRIORITIES, "优先级")
     _check_scope(scope)
     if progress is not None and (progress < 0 or progress > 100):
         raise ValueError("进度必须在 0-100 之间")
+
+    if action == "scan":
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.TASK_PHOTO_SCHEMA,
+            rules=photo_scan_service.TASK_PHOTO_RULES,
+            records_key="tasks",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到工作任务。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        async with async_session_factory() as session:
+            existing_result = await session.execute(
+                select(Task.content).where(
+                    Task.archived == False,
+                    build_access_filter(Task, account_id, group_id),
+                )
+            )
+            existing_contents = {
+                (text or "").strip().lower()
+                for text in existing_result.scalars().all()
+            }
+            shared_with_json = await _resolve_shared_with(
+                session, shared_with, scope, group_id
+            )
+            for rec in records:
+                task_content = _photo_text(rec.get("content"))
+                if not task_content:
+                    skipped += 1
+                    continue
+                key = task_content.strip().lower()
+                if key in existing_contents:
+                    warnings.append(
+                        f"⚠️ 工作任务「{task_content[:20]}」已存在，已跳过"
+                    )
+                    skipped += 1
+                    continue
+
+                start = _photo_date(rec.get("start_date")) or _today_shanghai()
+                end = _photo_date(rec.get("end_date"))
+                if end and end < start:
+                    warnings.append(
+                        f"⚠️ 任务「{task_content[:20]}」结束日期早于开始日期，已忽略结束日期"
+                    )
+                    end = None
+
+                task = Task(
+                    content=task_content,
+                    start_date=start,
+                    end_date=end,
+                    priority=_photo_priority(rec.get("priority")),
+                    progress=0,
+                    scope=scope if scope is not None else "shared",
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=(
+                        group_id
+                        if (scope in (None, "shared") and not shared_with_json)
+                        else None
+                    ),
+                )
+                session.add(task)
+                await session.flush()
+                existing_contents.add(key)
+                date_label = f"{start} ~ {end}" if end else f"{start} 起"
+                added.append(
+                    f"  📋 [{task.id}] {task_content[:50]}（{date_label}，{task.priority}）"
+                )
+            await session.commit()
+
+        if not added:
+            return "\n".join(["📷 没有识别到可创建的工作任务。", *warnings])
+
+        lines = [f"📷 已从照片创建 {len(added)} 个工作任务：", *added, *warnings]
+        if skipped:
+            lines.append(f"另有 {skipped} 条重复或信息不完整，已跳过。")
+        return "\n".join(lines)
 
     if action == "create":
         if not content:
@@ -1698,9 +2501,330 @@ async def task_tool(
 
 # ==================== 租房水电 ====================
 
+_RENTAL_READING_FIELDS = {
+    "electricity": "electricity_reading",
+    "cold_water": "cold_water_reading",
+    "hot_water": "hot_water_reading",
+}
+
+
+def _meter_value(reading: Optional[MeterReading], meter_type: str) -> Optional[float]:
+    """取一条抄表记录中某块表的读数"""
+    if reading is None:
+        return None
+    value = getattr(reading, _RENTAL_READING_FIELDS[meter_type], None)
+    return None if value is None else float(value)
+
+
+def _parse_attachment_id_list(raw: Optional[str]) -> list[int]:
+    """解析逗号/空格分隔的附件 id"""
+    if not raw:
+        return []
+    ids: list[int] = []
+    normalized = (
+        str(raw)
+        .replace("，", ",")
+        .replace(";", ",")
+        .replace("；", ",")
+        .replace(" ", ",")
+    )
+    for part in normalized.split(","):
+        text = part.strip()
+        if not text.isdigit():
+            continue
+        value = int(text)
+        if value not in ids:
+            ids.append(value)
+    return ids
+
+
+def _append_note(existing: Optional[str], extra: str, limit: int = 500) -> str:
+    """追加备注，避免重复内容并限制长度"""
+    text = (existing or "").strip()
+    extra = (extra or "").strip()
+    if not extra:
+        return text[:limit]
+    if not text:
+        return extra[:limit]
+    if extra in text:
+        return text[:limit]
+    return f"{text}；{extra}"[:limit]
+
+
+def _scan_note(
+    accepted: dict[str, MeterCandidate],
+    user_notes: Optional[str],
+    carried: Optional[dict[str, float]] = None,
+) -> Optional[str]:
+    """生成抄表记录的自动备注（来源照片 + 沿用说明）"""
+    bits: list[str] = []
+    if accepted:
+        sources = "、".join(
+            f"{METER_LABELS[t]} {cand.value:g}（{cand.filename}）"
+            for t, cand in accepted.items()
+        )
+        bits.append(f"📷 照片识别：{sources}")
+    if carried:
+        bits.append(
+            "未识别："
+            + "、".join(
+                f"{METER_LABELS[t]}沿用上次读数 {value:g}"
+                for t, value in carried.items()
+            )
+        )
+    if user_notes and user_notes.strip():
+        bits.append(user_notes.strip())
+    return "；".join(bits)[:500] or None
+
+
+async def _find_scan_baseline(
+    session: AsyncSession,
+    account_id: str,
+    group_id: Optional[int],
+    target_date: date,
+) -> tuple[Optional[MeterReading], bool]:
+    """查找抄表基准：同日自己的记录优先，否则取此前最近一条可见记录。
+
+    返回 (基准记录, 是否为同日已有记录)。
+    """
+    same_day = await session.execute(
+        select(MeterReading).where(
+            MeterReading.created_by == account_id,
+            MeterReading.reading_date == target_date,
+        )
+    )
+    existing = same_day.scalar_one_or_none()
+    if existing is not None:
+        return existing, True
+
+    previous = await session.execute(
+        select(MeterReading)
+        .where(build_access_filter(MeterReading, account_id, group_id))
+        .where(MeterReading.reading_date < target_date)
+        .order_by(MeterReading.reading_date.desc())
+        .limit(1)
+    )
+    return previous.scalar_one_or_none(), False
+
+
+async def _handle_rental_scan(
+    *,
+    account_id: str,
+    group_id: Optional[int],
+    reading_date: Optional[str],
+    attachment_ids: Optional[str],
+    notes: Optional[str],
+    scope: Optional[str],
+    shared_with: Optional[str],
+    save_scanned: bool,
+) -> str:
+    """读照片 → 汇总读数 → 校验 → 直接写入抄表记录"""
+    target_date = (
+        _parse_date(reading_date, "抄表日期")
+        if reading_date
+        else _today_shanghai()
+    )
+
+    images, ignored, too_many, load_error = await _load_photo_images(
+        account_id, attachment_ids
+    )
+    if load_error:
+        return f"❌ {load_error}"
+
+    async with async_session_factory() as session:
+        scans = await scan_meter_images(images)
+
+        # 按表类型汇总候选读数（一张照片可能拍到多个表）
+        candidates: dict[str, list[MeterCandidate]] = {t: [] for t in METER_TYPES}
+        for scan in scans:
+            for cand in scan.meters:
+                if cand.meter_type in candidates:
+                    candidates[cand.meter_type].append(cand)
+
+        accepted: dict[str, MeterCandidate] = {}
+        warnings: list[str] = []
+        for meter_type in METER_TYPES:
+            items = candidates[meter_type]
+            if not items:
+                continue
+            label = METER_LABELS[meter_type]
+            confident = [c for c in items if c.confidence >= MIN_SAVE_CONFIDENCE]
+            if not confident:
+                best = max(items, key=lambda c: c.confidence)
+                warnings.append(
+                    f"⚠️ {label}照片不够清晰：识别到 {best.value:g}，"
+                    f"但置信度仅 {best.confidence:.0%}，未自动记录"
+                )
+                continue
+
+            values = {round(c.value, 2) for c in confident}
+            if len(values) > 1:
+                detail = "、".join(
+                    f"{c.value:g}（{c.filename}）" for c in confident
+                )
+                warnings.append(
+                    f"⚠️ {label}多张照片读数不一致：{detail}，请确认后手动记录"
+                )
+                continue
+
+            accepted[meter_type] = max(confident, key=lambda c: c.confidence)
+
+        for scan in scans:
+            if scan.error:
+                warnings.append(
+                    f"⚠️ 照片「{scan.filename}」未能识别：{scan.error}"
+                )
+        if too_many:
+            warnings.append("⚠️ 一次最多识别 6 张照片，多余的照片已忽略")
+
+        if not accepted:
+            lines = [f"📷 未能从照片中记录 {target_date.isoformat()} 的读数。"]
+            if ignored:
+                lines.append("（已忽略非图片附件：" + "、".join(ignored) + "）")
+            if warnings:
+                lines.extend(warnings)
+                lines.append("可以让主人补拍清晰的照片，或直接告诉我读数，我用 add_reading 记录。")
+            else:
+                lines.append(
+                    "没有识别到电表/凉水表/热水表，请确认照片是否清晰、"
+                    "是否拍到了表盘读数。"
+                )
+            return "\n".join(lines)
+
+        baseline, is_same_day = await _find_scan_baseline(
+            session, account_id, group_id, target_date
+        )
+
+        # 表只会越走越大：读数低于上次记录时拒绝采用
+        for meter_type in list(accepted):
+            previous = _meter_value(baseline, meter_type)
+            if previous is not None and accepted[meter_type].value < previous - 1e-6:
+                warnings.append(
+                    f"⚠️ {METER_LABELS[meter_type]}识别为 "
+                    f"{accepted[meter_type].value:g}，小于上次读数 {previous:g}，"
+                    "疑似看错位数，未采用"
+                )
+                accepted.pop(meter_type)
+
+        missing = [t for t in METER_TYPES if t not in accepted]
+        carried: dict[str, float] = {}
+        if not is_same_day and baseline is not None:
+            for meter_type in missing:
+                previous = _meter_value(baseline, meter_type)
+                if previous is not None:
+                    carried[meter_type] = previous
+        missing_without_baseline = [t for t in missing if t not in carried]
+
+        saved: Optional[MeterReading] = None
+        if save_scanned and accepted:
+            if is_same_day and baseline is not None:
+                # 同日已有记录：只更新这次拍到的表，其余保持原值
+                for meter_type, cand in accepted.items():
+                    setattr(
+                        baseline,
+                        _RENTAL_READING_FIELDS[meter_type],
+                        cand.value,
+                    )
+                if notes:
+                    baseline.notes = _append_note(baseline.notes, notes)
+                baseline.updated_at = datetime.now(timezone.utc)
+                await _apply_sharing_update(
+                    session, baseline, scope, shared_with, group_id, account_id
+                )
+                await session.commit()
+                saved = baseline
+            elif not missing_without_baseline:
+                shared_with_json = await _resolve_shared_with(
+                    session, shared_with, scope, group_id
+                )
+                values = {
+                    t: accepted[t].value if t in accepted else carried[t]
+                    for t in METER_TYPES
+                }
+                reading = MeterReading(
+                    reading_date=target_date,
+                    electricity_reading=round(values["electricity"], 2),
+                    cold_water_reading=round(values["cold_water"], 2),
+                    hot_water_reading=round(values["hot_water"], 2),
+                    notes=_scan_note(accepted, notes, carried),
+                    scope=scope if scope is not None else "shared",
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=(
+                        group_id
+                        if (scope in (None, "shared") and not shared_with_json)
+                        else None
+                    ),
+                )
+                session.add(reading)
+                await session.commit()
+                await session.refresh(reading)
+                saved = reading
+
+        lines: list[str] = []
+        if saved is not None:
+            verb = "已更新" if is_same_day else "已记录"
+            lines.append(
+                f"📷 {verb} {target_date.isoformat()} 的抄表数据 [{saved.id}]："
+            )
+        elif accepted:
+            lines.append(
+                f"📷 已识别照片，但暂未完整记录 {target_date.isoformat()} 的抄表数据："
+            )
+        else:
+            lines.append(f"📷 未能从照片中记录 {target_date.isoformat()} 的读数。")
+
+        for meter_type in METER_TYPES:
+            label = METER_LABELS[meter_type]
+            unit = METER_UNITS[meter_type]
+            if meter_type in accepted:
+                cand = accepted[meter_type]
+                lines.append(
+                    f"  {label}: {cand.value:g} {unit}"
+                    f"（照片：{cand.filename}，置信度 {cand.confidence:.0%}）"
+                )
+            elif saved is not None and is_same_day and baseline is not None:
+                previous = _meter_value(baseline, meter_type)
+                lines.append(
+                    f"  {label}: {previous:g} {unit}（未重拍，保留原记录）"
+                )
+            elif saved is not None and meter_type in carried:
+                lines.append(
+                    f"  {label}: {carried[meter_type]:g} {unit}"
+                    "（未识别到，沿用上次读数）"
+                )
+            else:
+                lines.append(f"  {label}: 未识别")
+
+        if ignored:
+            lines.append("（已忽略非图片附件：" + "、".join(ignored) + "）")
+        lines.extend(warnings)
+
+        if saved is None and accepted and not save_scanned:
+            lines.append("当前设置为只识别不记录；主人确认后可用 add_reading 记录。")
+        elif (
+            saved is None
+            and accepted
+            and not is_same_day
+            and missing_without_baseline
+        ):
+            missing_labels = "、".join(
+                METER_LABELS[t] for t in missing_without_baseline
+            )
+            lines.append(
+                f"缺少 {missing_labels} 的读数且没有历史记录可沿用，"
+                "请补拍或直接告诉我数值。"
+            )
+
+        if saved is not None:
+            lines.append("如需修正，可用 update_reading 修改。")
+        return "\n".join(lines)
+
+
 class RentalToolInput(BaseModel):
-    """租房水电参数。action: add_reading 添加抄表 / list_readings 查询 / summary 月度汇总 / update_reading 修改 / delete_reading 删除 / get_config 查看单价 / update_config 修改单价"""
+    """租房水电参数。action: scan_meter 拍照识别抄表 / add_reading 添加抄表 / list_readings 查询 / summary 月度汇总 / update_reading 修改 / delete_reading 删除 / get_config 查看单价 / update_config 修改单价"""
     action: Literal[
+        "scan_meter",
         "add_reading",
         "list_readings",
         "summary",
@@ -1710,10 +2834,12 @@ class RentalToolInput(BaseModel):
         "update_config",
     ] = Field(description="操作类型")
     reading_id: Optional[int] = Field(None, description="抄表记录ID（update_reading/delete_reading 时必填）")
-    reading_date: Optional[str] = Field(None, description="抄表日期，格式：YYYY-MM-DD（add_reading 时必填）")
+    reading_date: Optional[str] = Field(None, description="抄表日期，格式：YYYY-MM-DD（add_reading 时必填；scan_meter 默认今天）")
     electricity_reading: Optional[float] = Field(None, description="电表读数（度，add_reading 时必填）")
     cold_water_reading: Optional[float] = Field(None, description="凉水表读数（吨，add_reading 时必填）")
     hot_water_reading: Optional[float] = Field(None, description="热水表读数（吨，add_reading 时必填）")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan_meter 用；不传则使用本条消息上传的所有图片）")
+    save_scanned: Optional[bool] = Field(None, description="scan_meter 识别后是否直接写入数据库，默认 true")
     notes: Optional[str] = Field(None, description="备注（可选）")
     start_date: Optional[str] = Field(None, description="开始日期，格式：YYYY-MM-DD（list_readings 用，默认30天前）")
     end_date: Optional[str] = Field(None, description="结束日期，格式：YYYY-MM-DD（list_readings 用，默认今天）")
@@ -1735,6 +2861,8 @@ async def rental_tool(
     electricity_reading: Optional[float] = None,
     cold_water_reading: Optional[float] = None,
     hot_water_reading: Optional[float] = None,
+    attachment_ids: Optional[str] = None,
+    save_scanned: Optional[bool] = None,
     notes: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -1746,11 +2874,27 @@ async def rental_tool(
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """租房水电管理（抄表记录、月度费用汇总与单价配置）。action 可选值：add_reading（添加抄表）/ list_readings（查询抄表）/ summary（月度汇总）/ update_reading（修改）/ delete_reading（删除）/ get_config（查看单价）/ update_config（修改单价，仅管理员）。"""
+    """租房水电管理（抄表记录、月度费用汇总与单价配置）。action 可选值：scan_meter（上传水电表照片自动识别并记录）/ add_reading（手动添加抄表）/ list_readings（查询抄表）/ summary（月度汇总）/ update_reading（修改）/ delete_reading（删除）/ get_config（查看单价）/ update_config（修改单价，仅管理员）。
+
+    scan_meter 说明：主人发来水电表照片时使用。不传 attachment_ids 时默认读取本条消息里的所有图片；
+    凉水表通常为蓝色、热水表通常为红色、电表外观明显不同。识别结果会按上次读数校验，
+    低于上次读数或置信度不足的结果不会写入；没拍到的表会沿用上次读数，并在回复里说明。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_scope(scope)
     _check_readings(electricity_reading, cold_water_reading, hot_water_reading)
+
+    if action == "scan_meter":
+        return await _handle_rental_scan(
+            account_id=account_id,
+            group_id=group_id,
+            reading_date=reading_date,
+            attachment_ids=attachment_ids,
+            notes=notes,
+            scope=scope,
+            shared_with=shared_with,
+            save_scanned=True if save_scanned is None else bool(save_scanned),
+        )
 
     if action == "add_reading":
         if not reading_date or electricity_reading is None or cold_water_reading is None or hot_water_reading is None:
@@ -2021,14 +3165,15 @@ async def rental_tool(
             f"  热水：{settings.HOT_WATER_PRICE} 元/吨"
         )
 
-    return f"❌ 未知操作: {action}，可选: add_reading/list_readings/summary/update_reading/delete_reading/get_config/update_config"
+    return f"❌ 未知操作: {action}，可选: scan_meter/add_reading/list_readings/summary/update_reading/delete_reading/get_config/update_config"
 
 
 # ==================== 购物清单 ====================
 
 class ShoppingToolInput(BaseModel):
-    """购物清单参数。action: add 添加 / list 查询 / update 编辑 / toggle 切换购买状态 / delete 删除"""
-    action: Literal["add", "list", "update", "toggle", "delete"] = Field(description="操作类型")
+    """购物清单参数。action: scan 拍照录入 / add 添加 / list 查询 / update 编辑 / toggle 切换购买状态 / delete 删除"""
+    action: Literal["scan", "add", "list", "update", "toggle", "delete"] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     item_id: Optional[int] = Field(None, description="清单项ID（update/toggle/delete 时必填）")
     name: Optional[str] = Field(None, description="物品名称（add 时必填）")
     notes: Optional[str] = Field(None, description="备注（可选；数量/规格也写这里，如'3个'、'500g'）")
@@ -2043,6 +3188,7 @@ class ShoppingToolInput(BaseModel):
 @_guard_tool
 async def shopping_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     item_id: Optional[int] = None,
     name: Optional[str] = None,
     notes: Optional[str] = None,
@@ -2052,11 +3198,85 @@ async def shopping_tool(
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
 ) -> str:
-    """购物清单管理。action 可选值：add（添加，如用户说"要买XX"时）/ list（查询）/ update（编辑）/ toggle（切换购买状态，如"买了XX"时）/ delete（删除）。"""
+    """购物清单管理。action 可选值：scan（从购物清单/商品包装/购物车截图识别并添加）/ add（添加，如用户说"要买XX"时）/ list（查询）/ update（编辑）/ toggle（切换购买状态，如"买了XX"时）/ delete（删除）。"""
     account_id = _account_id()
     group_id = _group_id()
     _check_choice(category, ("online", "offline"), "分类")
     _check_scope(scope)
+
+    if action == "scan":
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.SHOPPING_PHOTO_SCHEMA,
+            rules=photo_scan_service.SHOPPING_PHOTO_RULES,
+            records_key="items",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到购物清单内容。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        async with async_session_factory() as session:
+            existing_result = await session.execute(
+                select(ShoppingItem.name).where(
+                    ShoppingItem.purchased == False,
+                    build_access_filter(ShoppingItem, account_id, group_id),
+                )
+            )
+            existing_names = {
+                (name or "").strip().lower()
+                for name in existing_result.scalars().all()
+            }
+            shared_with_json = await _resolve_shared_with(
+                session, shared_with, scope, group_id
+            )
+            for rec in records:
+                item_name = _photo_text(rec.get("name"))
+                if not item_name:
+                    skipped += 1
+                    continue
+                key = item_name.strip().lower()
+                if key in existing_names:
+                    warnings.append(
+                        f"⚠️ 购物清单「{item_name}」已存在，已跳过"
+                    )
+                    skipped += 1
+                    continue
+
+                item_category = (_photo_text(rec.get("category")) or "").lower()
+                if item_category not in ("online", "offline"):
+                    item_category = "offline"
+                item = ShoppingItem(
+                    name=item_name[:200],
+                    notes=_photo_text(rec.get("notes")),
+                    category=item_category,
+                    scope=scope if scope is not None else "shared",
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=(
+                        group_id
+                        if (scope in (None, "shared") and not shared_with_json)
+                        else None
+                    ),
+                )
+                session.add(item)
+                await session.flush()
+                existing_names.add(key)
+                cat_emoji = "🛒" if item.category == "online" else "🏪"
+                note = f"（{item.notes}）" if item.notes else ""
+                added.append(f"  {cat_emoji} [{item.id}] {item.name}{note}")
+            await session.commit()
+
+        if not added:
+            return "\n".join(["📷 没有识别到可添加的购物清单项。", *warnings])
+
+        lines = [f"📷 已从照片添加 {len(added)} 项购物清单：", *added, *warnings]
+        if skipped:
+            lines.append(f"另有 {skipped} 条重复或信息不完整，已跳过。")
+        return "\n".join(lines)
 
     if action == "add":
         if not name:
@@ -2190,8 +3410,9 @@ class OrderItemArg(BaseModel):
 
 
 class MenuToolInput(BaseModel):
-    """家庭小馆（点菜）参数。action: add_dish 添加菜品 / list_dishes 菜单库 / update_dish 修改菜品 / delete_dish 删除菜品 / create_order 点菜生成菜单 / list_orders 菜单记录 / get_order 菜单详情 / delete_order 删除菜单 / add_order_items 加菜 / update_order_item 改菜 / remove_order_item 去菜 / update_order 改菜单 / generate_shopping_list 生成购物清单"""
+    """家庭小馆（点菜）参数。action: scan 拍照录入菜品 / add_dish 添加菜品 / list_dishes 菜单库 / update_dish 修改菜品 / delete_dish 删除菜品 / create_order 点菜生成菜单 / list_orders 菜单记录 / get_order 菜单详情 / delete_order 删除菜单 / add_order_items 加菜 / update_order_item 改菜 / remove_order_item 去菜 / update_order 改菜单 / generate_shopping_list 生成购物清单"""
     action: Literal[
+        "scan",
         "add_dish",
         "list_dishes",
         "update_dish",
@@ -2206,6 +3427,7 @@ class MenuToolInput(BaseModel):
         "update_order",
         "generate_shopping_list",
     ] = Field(description="操作类型")
+    attachment_ids: Optional[str] = Field(None, description="照片附件 id，逗号分隔（scan 用；不传则使用本条消息上传的所有图片）")
     dish_id: Optional[int] = Field(None, description="菜品ID（update_dish/delete_dish 时必填）")
     order_id: Optional[int] = Field(None, description="菜单ID（get_order/delete_order/add_order_items/update_order_item/remove_order_item/update_order/generate_shopping_list 时必填）")
     item_id: Optional[int] = Field(None, description="菜单中某道菜的ID（update_order_item/remove_order_item 时必填，可从 get_order 获取）")
@@ -2276,6 +3498,7 @@ def _ingredients_brief(raw: Optional[str], limit: int = 4) -> str:
 @_guard_tool
 async def menu_tool(
     action: str,
+    attachment_ids: Optional[str] = None,
     dish_id: Optional[int] = None,
     order_id: Optional[int] = None,
     item_id: Optional[int] = None,
@@ -2295,6 +3518,7 @@ async def menu_tool(
     shared_with: Optional[str] = None,
 ) -> str:
     """家庭小馆：管理菜单库和点单生成菜单。action 可选值：
+    scan（上传菜品照片/菜谱照片，自动识别菜名并加入家庭菜单库，照片会作为菜品图片）
     add_dish（上传菜品到家庭菜单库，需 name，可带 category/description/ingredients/tags；同组任何人都能管理菜品）
     list_dishes（查看家庭菜单库里有什么菜）
     update_dish / delete_dish（修改/删除菜单库里的菜，需 dish_id；同组任何人都可以操作）
@@ -2311,10 +3535,118 @@ async def menu_tool(
     account_id = _account_id()
     group_id = _group_id()
     _check_scope(scope)
-    if action in ("add_dish", "update_dish") and (
+    if action in ("scan", "add_dish", "update_dish") and (
         scope == "personal" or shared_with
     ):
         return "❌ 菜品只按家庭组共享，不支持个人或指定共享"
+
+    if action == "scan":
+        if group_id is None:
+            return "❌ 请先加入家庭组，菜品会共享给全家人"
+        records, warnings, error = await _scan_domain_photos(
+            account_id,
+            attachment_ids,
+            schema=photo_scan_service.DISH_PHOTO_SCHEMA,
+            rules=photo_scan_service.DISH_PHOTO_RULES,
+            records_key="dish",
+        )
+        if error:
+            return f"❌ {error}"
+        if not records:
+            return "\n".join(["📷 没有识别到菜品。", *warnings])
+
+        added: list[str] = []
+        skipped = 0
+        async with async_session_factory() as session:
+            existing_result = await session.execute(
+                select(Dish.name).where(Dish.group_id == group_id)
+            )
+            existing_names = {
+                (name or "").strip().lower()
+                for name in existing_result.scalars().all()
+            }
+            for rec in records:
+                dish_name = _photo_text(rec.get("name"))
+                if not dish_name:
+                    warnings.append("⚠️ 有一张照片看不出菜名，已跳过")
+                    skipped += 1
+                    continue
+                if len(dish_name) > 100:
+                    warnings.append(f"⚠️ 菜名「{dish_name[:20]}」过长，已跳过")
+                    skipped += 1
+                    continue
+                key = dish_name.strip().lower()
+                if key in existing_names:
+                    warnings.append(f"⚠️ 菜单库已有「{dish_name}」，已跳过")
+                    skipped += 1
+                    continue
+
+                dish_category = (
+                    _photo_text(rec.get("category")) or "other"
+                ).lower()
+                try:
+                    validate_category(dish_category)
+                except ValueError:
+                    dish_category = "other"
+
+                description = _photo_text(rec.get("description"))
+                if description and len(description) > 1000:
+                    description = description[:1000]
+
+                raw_ingredients = rec.get("ingredients")
+                raw_tags = rec.get("tags")
+                try:
+                    parsed_ingredients = parse_ingredients_input(
+                        raw_ingredients if isinstance(raw_ingredients, str) else ""
+                    )
+                except ValueError as exc:
+                    warnings.append(f"⚠️ 「{dish_name}」食材信息不完整：{exc}")
+                    parsed_ingredients = []
+                try:
+                    parsed_tags = parse_tags_input(
+                        raw_tags if isinstance(raw_tags, str) else ""
+                    )
+                except ValueError as exc:
+                    warnings.append(f"⚠️ 「{dish_name}」标签信息不完整：{exc}")
+                    parsed_tags = []
+                try:
+                    dish_image = validate_image_url(
+                        _photo_text(rec.get("_url"))
+                    )
+                except ValueError:
+                    dish_image = None
+
+                dish = Dish(
+                    name=dish_name,
+                    category=dish_category,
+                    description=description,
+                    image_url=dish_image,
+                    ingredients=ingredients_to_json(parsed_ingredients),
+                    tags=tags_to_json(parsed_tags),
+                    available=True,
+                    created_by=account_id,
+                    group_id=group_id,
+                )
+                session.add(dish)
+                await session.flush()
+                existing_names.add(key)
+                category_label = CATEGORY_LABELS.get(
+                    dish_category, dish_category
+                )
+                added.append(f"  🍳 [{dish.id}] {dish_name}（{category_label}）")
+            await session.commit()
+
+        if not added:
+            return "\n".join(["📷 没有识别到可加入菜单库的菜品。", *warnings])
+
+        lines = [
+            f"📷 已从照片加入菜单库 {len(added)} 道菜（照片已作为菜品图片）：",
+            *added,
+            *warnings,
+        ]
+        if skipped:
+            lines.append(f"另有 {skipped} 条不完整或重复，已跳过。")
+        return "\n".join(lines)
 
     if action == "add_dish":
         if not name or not name.strip():
