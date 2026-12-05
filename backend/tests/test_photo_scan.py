@@ -391,6 +391,122 @@ async def test_menu_scan_adds_dish_with_photo(
 
 
 @pytest.mark.asyncio
+async def test_menu_scan_uses_user_name_when_vision_cannot_read_dish_name(
+    photo_context, db_session, monkeypatch
+):
+    """主人说了菜名、照片里没有菜名时，以主人的说法为准并把照片作为菜品图片"""
+    from backend.app.agent.tools import menu_tool
+
+    await _add_photo(db_session, 109, "一盘菜.jpg")
+    current_attachment_ids.set((109,))
+    monkeypatch.setattr(
+        photo_scan_service,
+        "request_image_json",
+        _fake_vision(
+            {
+                "dish": {
+                    "name": None,
+                    "category": "meat",
+                    "description": None,
+                    "ingredients": None,
+                    "tags": None,
+                }
+            }
+        ),
+    )
+
+    result = await menu_tool.ainvoke({"action": "scan", "name": "红烧肉"})
+
+    assert "已从照片加入菜单库 1 道菜" in result
+    async with AsyncSession(test_engine) as session:
+        dish = await session.scalar(select(Dish).where(Dish.name == "红烧肉"))
+        assert dish is not None
+        assert dish.image_url == "/files/chat/109.jpg"
+
+
+@pytest.mark.asyncio
+async def test_menu_scan_prefers_user_name_over_vision_guess(
+    photo_context, db_session, monkeypatch
+):
+    """只有一张照片时，主人说的菜名优先于视觉模型的猜测"""
+    from backend.app.agent.tools import menu_tool
+
+    await _add_photo(db_session, 110, "一盘菜.jpg")
+    current_attachment_ids.set((110,))
+    monkeypatch.setattr(
+        photo_scan_service,
+        "request_image_json",
+        _fake_vision(
+            {
+                "dish": {
+                    "name": "糖醋里脊",
+                    "category": "other",
+                    "description": None,
+                    "ingredients": None,
+                    "tags": None,
+                }
+            }
+        ),
+    )
+
+    result = await menu_tool.ainvoke({"action": "scan", "name": "红烧肉"})
+
+    assert "已从照片加入菜单库 1 道菜" in result
+    async with AsyncSession(test_engine) as session:
+        names = (await session.execute(select(Dish.name))).scalars().all()
+        assert names == ["红烧肉"]
+        dish = await session.scalar(select(Dish).where(Dish.name == "红烧肉"))
+        assert dish.image_url == "/files/chat/110.jpg"
+
+
+@pytest.mark.asyncio
+async def test_menu_scan_creates_dish_from_user_name_when_vision_returns_nothing(
+    photo_context, db_session, monkeypatch
+):
+    """视觉模型完全没识别出菜品时，仍用主人的菜名 + 照片创建菜品"""
+    from backend.app.agent.tools import menu_tool
+
+    await _add_photo(db_session, 111, "清蒸鱼.jpg")
+    current_attachment_ids.set((111,))
+    monkeypatch.setattr(
+        photo_scan_service,
+        "request_image_json",
+        _fake_vision({"dish": None}),
+    )
+
+    result = await menu_tool.ainvoke({"action": "scan", "name": "清蒸鱼"})
+
+    assert "已从照片加入菜单库 1 道菜" in result
+    async with AsyncSession(test_engine) as session:
+        dish = await session.scalar(select(Dish).where(Dish.name == "清蒸鱼"))
+        assert dish is not None
+        assert dish.image_url == "/files/chat/111.jpg"
+
+
+@pytest.mark.asyncio
+async def test_menu_scan_without_user_name_skips_unnamed_dish(
+    photo_context, db_session, monkeypatch
+):
+    """主人没说菜名、照片里也看不出菜名时，提示模型带上 name 重试"""
+    from backend.app.agent.tools import menu_tool
+
+    await _add_photo(db_session, 112, "一盘菜.jpg")
+    current_attachment_ids.set((112,))
+    monkeypatch.setattr(
+        photo_scan_service,
+        "request_image_json",
+        _fake_vision({"dish": {"name": None, "category": "other"}}),
+    )
+
+    result = await menu_tool.ainvoke({"action": "scan"})
+
+    assert "看不出菜名" in result
+    assert "name 参数再 scan" in result
+    async with AsyncSession(test_engine) as session:
+        assert (await session.execute(select(Dish))).scalars().all() == []
+
+
+@pytest.mark.asyncio
 async def test_anniversary_scan_only_accepts_gregorian_date(
     photo_context, db_session, monkeypatch
 ):

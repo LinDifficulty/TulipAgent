@@ -317,15 +317,18 @@ async def _load_photo_images(
     return images, ignored, too_many, None
 
 
-async def _scan_domain_photos(
+async def _scan_domain_photos_with_images(
     account_id: str,
     attachment_ids: Optional[str],
     *,
     schema: str,
     rules: str,
     records_key: str,
-) -> tuple[list[dict], list[str], Optional[str]]:
-    """加载照片并按领域结构识别，返回 (记录, 警告, 错误)"""
+) -> tuple[list[dict], list[str], Optional[str], list[ChatAttachment]]:
+    """加载照片并按领域结构识别，返回 (记录, 警告, 错误, 图片附件)。
+
+    菜单拍照录入需要图片本身（把聊天照片作为菜品图片），因此单独暴露图片列表。
+    """
     images, ignored, too_many, error = await _load_photo_images(
         account_id, attachment_ids
     )
@@ -338,7 +341,7 @@ async def _scan_domain_photos(
             f"一次最多识别 {MAX_PHOTO_ATTACHMENTS} 张照片，多余的照片已忽略"
         )
     if error:
-        return [], warnings, error
+        return [], warnings, error, images
 
     batch = await photo_scan_service.scan_photo_records(
         images,
@@ -347,7 +350,64 @@ async def _scan_domain_photos(
         records_key=records_key,
     )
     warnings.extend(batch.errors)
-    return batch.records, warnings, None
+    return batch.records, warnings, None, images
+
+
+async def _scan_domain_photos(
+    account_id: str,
+    attachment_ids: Optional[str],
+    *,
+    schema: str,
+    rules: str,
+    records_key: str,
+) -> tuple[list[dict], list[str], Optional[str]]:
+    """加载照片并按领域结构识别，返回 (记录, 警告, 错误)"""
+    records, warnings, error, _ = await _scan_domain_photos_with_images(
+        account_id,
+        attachment_ids,
+        schema=schema,
+        rules=rules,
+        records_key=records_key,
+    )
+    return records, warnings, error
+
+
+def _apply_user_dish_name(
+    records: list[dict],
+    user_name: str,
+    images: list[ChatAttachment],
+) -> None:
+    """把主人说出的菜名套用到菜品识别结果上。
+
+    菜品照片通常只是菜的样子、没有可识别的文字，视觉模型会返回 name=null。
+    主人既然说了菜名，就以主人的说法为准，照片只作为菜品图片：
+
+    - 一条识别结果：直接用主人的菜名（视觉模型认错时也能纠正）；
+    - 多条识别结果：只补全第一条没有菜名的记录，不覆盖照片里明确写出的菜名；
+    - 视觉模型一条都没识别出来：用主人的菜名 + 第一张照片创建菜品。
+    """
+    if not records:
+        if not images:
+            return
+        first = images[0]
+        records.append(
+            {
+                "name": user_name,
+                "_attachment_id": getattr(first, "id", None),
+                "_filename": getattr(first, "filename", None) or "照片",
+                "_url": getattr(first, "url", None),
+            }
+        )
+        return
+
+    if len(records) == 1:
+        records[0]["name"] = user_name
+        return
+
+    for record in records:
+        if not _photo_text(record.get("name")):
+            record["name"] = user_name
+            return
 
 
 def _check_readings(electricity: Optional[float], cold: Optional[float], hot: Optional[float]) -> None:
@@ -3432,7 +3492,7 @@ class MenuToolInput(BaseModel):
     order_id: Optional[int] = Field(None, description="菜单ID（get_order/delete_order/add_order_items/update_order_item/remove_order_item/update_order/generate_shopping_list 时必填）")
     item_id: Optional[int] = Field(None, description="菜单中某道菜的ID（update_order_item/remove_order_item 时必填，可从 get_order 获取）")
     quantity: Optional[int] = Field(None, description="数量（update_order_item 用，1-99）")
-    name: Optional[str] = Field(None, description="菜名（add_dish 时必填；update_dish 时可选）")
+    name: Optional[str] = Field(None, description="菜名（add_dish 时必填；update_dish 时可选；scan 时如果主人已经说了菜名，必须传入——照片只作为菜品图片，不传会因认不出菜名被跳过）")
     category: Optional[str] = Field(None, description="分类（meat 荤菜 / veg 素菜 / soup 汤羹 / cold 凉菜 / staple 主食 / dessert 甜点 / drink 饮品 / other 其他）")
     keyword: Optional[str] = Field(None, description="搜索关键词，匹配菜名/介绍/标签（list_dishes 用，可选）")
     description: Optional[str] = Field(None, description="菜品介绍（可选）")
@@ -3518,7 +3578,7 @@ async def menu_tool(
     shared_with: Optional[str] = None,
 ) -> str:
     """家庭小馆：管理菜单库和点单生成菜单。action 可选值：
-    scan（上传菜品照片/菜谱照片，自动识别菜名并加入家庭菜单库，照片会作为菜品图片）
+    scan（上传菜品照片/菜谱照片，识别并加入家庭菜单库，照片会作为菜品图片。主人已经说了菜名时，把菜名传给 name——照片只作配图，不要因为认不出菜名就跳过）
     add_dish（上传菜品到家庭菜单库，需 name，可带 category/description/ingredients/tags；同组任何人都能管理菜品）
     list_dishes（查看家庭菜单库里有什么菜）
     update_dish / delete_dish（修改/删除菜单库里的菜，需 dish_id；同组任何人都可以操作）
@@ -3543,7 +3603,11 @@ async def menu_tool(
     if action == "scan":
         if group_id is None:
             return "❌ 请先加入家庭组，菜品会共享给全家人"
-        records, warnings, error = await _scan_domain_photos(
+        # 主人已经说了菜名时，照片只作为菜品图片，不能因为视觉模型认不出菜名就跳过
+        user_dish_name = _photo_text(name)
+        if user_dish_name:
+            user_dish_name = user_dish_name[:100]
+        records, warnings, error, images = await _scan_domain_photos_with_images(
             account_id,
             attachment_ids,
             schema=photo_scan_service.DISH_PHOTO_SCHEMA,
@@ -3552,8 +3616,15 @@ async def menu_tool(
         )
         if error:
             return f"❌ {error}"
+        if user_dish_name:
+            _apply_user_dish_name(records, user_dish_name, images)
         if not records:
-            return "\n".join(["📷 没有识别到菜品。", *warnings])
+            lines = ["📷 没有识别到菜品。", *warnings]
+            if not user_dish_name:
+                lines.append(
+                    "如果主人已经说了菜名，请把菜名作为 name 参数再调用一次 scan。"
+                )
+            return "\n".join(lines)
 
         added: list[str] = []
         skipped = 0
@@ -3568,7 +3639,10 @@ async def menu_tool(
             for rec in records:
                 dish_name = _photo_text(rec.get("name"))
                 if not dish_name:
-                    warnings.append("⚠️ 有一张照片看不出菜名，已跳过")
+                    warnings.append(
+                        "⚠️ 有一张照片看不出菜名，已跳过。"
+                        "如果主人已经说了菜名，请把菜名作为 name 参数再 scan 一次。"
+                    )
                     skipped += 1
                     continue
                 if len(dish_name) > 100:
