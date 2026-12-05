@@ -77,6 +77,26 @@ const markdownComponents: Components = {
       </a>
     );
   },
+  // 图片（图片处理工具生成的九宫格拆分图等）—— 点击可打开原图
+  img: ({ src, alt }) => {
+    const rawSrc = typeof src === "string" ? src : "";
+    const resolved = rawSrc.startsWith("/files/") ? chatFileUrl(rawSrc) : rawSrc;
+    return (
+      <a
+        href={resolved}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="my-1.5 inline-block"
+      >
+        <img
+          src={resolved}
+          alt={alt ?? ""}
+          loading="lazy"
+          className="max-h-64 w-auto max-w-full rounded-lg border border-border object-contain"
+        />
+      </a>
+    );
+  },
   // 列表
   ul: ({ children }) => (
     <ul className="list-disc pl-5 my-1.5 space-y-0.5">{children}</ul>

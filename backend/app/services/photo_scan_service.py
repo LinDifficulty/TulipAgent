@@ -12,7 +12,10 @@ from datetime import datetime, timedelta, timezone
 from ..models.chat_attachment import ChatAttachment
 from .vision_utils import request_image_json
 
-MAX_SCAN_IMAGES = 6
+MAX_SCAN_IMAGES = 100
+# 并发识别上限：九宫格/拼图拆出几十张图时，分批调用视觉模型，
+# 避免一次性发出几十个请求被限流或拖垮接口
+MAX_SCAN_CONCURRENCY = 5
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 
@@ -185,8 +188,14 @@ async def scan_photo_records(
         return PhotoScanBatch()
 
     prompt = build_photo_prompt(schema, rules)
+    semaphore = asyncio.Semaphore(MAX_SCAN_CONCURRENCY)
+
+    async def scan_one(att: ChatAttachment):
+        async with semaphore:
+            return await request_image_json(att, prompt)
+
     results = await asyncio.gather(
-        *(request_image_json(att, prompt) for att in images),
+        *(scan_one(att) for att in images),
         return_exceptions=True,
     )
 

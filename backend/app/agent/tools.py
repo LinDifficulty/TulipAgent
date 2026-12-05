@@ -73,6 +73,8 @@ from .context import (
     current_is_admin,
 )
 from .file_tools import file_tool
+from .image_tools import image_tool
+from .web_tools import web_tool
 from .memory_utils import (
     FALLBACK_MEMORY_COUNT,
     MAX_MEMORY_CONTEXT,
@@ -189,7 +191,7 @@ def _normalize_limit(limit: Optional[int], default: int, maximum: int = 200) -> 
 
 # ==================== 拍照录入公共逻辑 ====================
 
-MAX_PHOTO_ATTACHMENTS = 6
+MAX_PHOTO_ATTACHMENTS = 100
 
 
 def _photo_text(value) -> Optional[str]:
@@ -2735,7 +2737,9 @@ async def _handle_rental_scan(
                     f"⚠️ 照片「{scan.filename}」未能识别：{scan.error}"
                 )
         if too_many:
-            warnings.append("⚠️ 一次最多识别 6 张照片，多余的照片已忽略")
+            warnings.append(
+                f"⚠️ 一次最多识别 {MAX_PHOTO_ATTACHMENTS} 张照片，多余的照片已忽略"
+            )
 
         if not accepted:
             lines = [f"📷 未能从照片中记录 {target_date.isoformat()} 的读数。"]
@@ -4382,6 +4386,8 @@ def get_all_tools():
         menu_tool,
         memory_tool,
         file_tool,
+        image_tool,
+        web_tool,
         get_current_time,
         calculate,
     ]

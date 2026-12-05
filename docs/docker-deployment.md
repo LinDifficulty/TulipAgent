@@ -81,6 +81,8 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com
 DEEPSEEK_MODEL=deepseek-flash
 ```
 
+**联网搜索**：`web_tool` 使用 DeepSeek 官方 Search / Fetch API（与 `DEEPSEEK_API_KEY` 共用同一个 Key），默认开启；不需要时设置 `WEB_SEARCH_ENABLED=false`。若 `DEEPSEEK_BASE_URL` 是未实现 `/v1/tools/*` 的第三方代理，可用 `DEEPSEEK_SEARCH_BASE_URL=https://api.deepseek.com` 单独指定搜索地址。
+
 **方式二：OpenAI（或兼容 API）**
 
 ```bash

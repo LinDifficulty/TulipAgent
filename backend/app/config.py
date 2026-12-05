@@ -33,6 +33,17 @@ class Settings(BaseSettings):
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     DEEPSEEK_MODEL: str = "deepseek-flash"
 
+    # 联网搜索（DeepSeek 官方 Search / Fetch API，与模型共用 API Key）
+    # 文档：https://api-docs.deepseek.com/zh-cn/guides/search/
+    WEB_SEARCH_ENABLED: bool = True
+    # 留空沿用 DEEPSEEK_BASE_URL；使用代理且代理不支持 /v1/tools/* 时单独配置
+    DEEPSEEK_SEARCH_BASE_URL: str = ""
+    WEB_SEARCH_DEFAULT_COUNT: int = 8      # 未指定时的返回条数
+    WEB_SEARCH_MAX_COUNT: int = 20         # 单次返回上限（官方上限 50）
+    WEB_SEARCH_TIMEOUT: int = 25           # 单次请求超时（秒）
+    WEB_SEARCH_CONTENT_CHARS: int = 2500   # 单条结果正文截断（字符）
+    WEB_SEARCH_TOTAL_CHARS: int = 14000    # 注入模型的结果总字符上限
+
     # 本地模型配置 (Ollama)
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen2.5:7b"
