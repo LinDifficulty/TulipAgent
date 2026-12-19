@@ -83,6 +83,10 @@ DEEPSEEK_MODEL=deepseek-flash
 
 **联网搜索**：`web_tool` 使用 DeepSeek 官方 Search / Fetch API（与 `DEEPSEEK_API_KEY` 共用同一个 Key），默认开启；不需要时设置 `WEB_SEARCH_ENABLED=false`。若 `DEEPSEEK_BASE_URL` 是未实现 `/v1/tools/*` 的第三方代理，可用 `DEEPSEEK_SEARCH_BASE_URL=https://api.deepseek.com` 单独指定搜索地址。
 
+**语音（录音转文字 / 回复播报）**：同样使用 DeepSeek 的 `/v1/tools/asr` 与 `/v1/tools/tts`，与 `DEEPSEEK_API_KEY` 共用同一个 Key，默认开启；不需要时设置 `VOICE_ENABLED=false`（前端会隐藏麦克风和播报按钮）。若代理地址不支持 `/v1/tools/*`，用 `DEEPSEEK_VOICE_BASE_URL=https://api.deepseek.com` 单独指定。其他可选项：`DEEPSEEK_TTS_VOICE=stella`（或 `tide`）、`VOICE_TTS_MAX_CHARS=1000`、`VOICE_TIMEOUT=60`。
+
+**站内消息通知**：后端进程内的调度器（APScheduler）每 `NOTIFICATION_SCAN_INTERVAL_SECONDS` 秒（默认 60）扫描一次日程提醒、待办到期、纪念日（提前 3 天 / 1 天 / 当天）和工作任务到期，并按共享范围为相关成员写入站内通知；网页端轮询未读通知，移动端通过系统本地通知提醒。无需额外配置。
+
 **方式二：OpenAI（或兼容 API）**
 
 ```bash
@@ -129,14 +133,10 @@ CORS_ORIGINS=http://example.com    # 仅在直接暴露后端端口时需要
 NEXT_PUBLIC_API_URL=              # 留空：前端用相对路径 /api/；填写完整地址：直接请求后端
 ```
 
-### 快递100 物流查询（可选）
+### 快递100 物流查询（已停用）
 
-```bash
-KUAIDI100_CUSTOMER=your_customer_id
-KUAIDI100_KEY=your_api_key
-```
-
-> 不配置则快递追踪功能不可用，不影响其他功能。
+快递追踪功能已停用（后端路由与调度任务均已注释，前端工作台不再显示入口），
+`KUAIDI100_CUSTOMER` / `KUAIDI100_KEY` 配置仅为日后恢复保留，无需填写。
 
 ## 常用管理命令
 
@@ -350,6 +350,23 @@ server {
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 600s;
+    }
+
+    # 电话模式流式语音（WebSocket，后端代理到 DeepSeek TTS 流式接口）。
+    # 必须带上 Upgrade / Connection 头，否则 Nginx 会把 WebSocket 握手当成普通
+    # HTTP 请求转发导致连接失败；关闭缓冲让 PCM 音频帧即时转发。
+    location = /api/voice/tts/ws {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 
     # API 请求透传（前端用相对路径 /api/，Nginx 直接转发）

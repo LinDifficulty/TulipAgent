@@ -11,6 +11,14 @@
     {
       "name": "EntryAbility_label",
       "value": "TulipAgent"
+    },
+    {
+      "name": "microphone_reason",
+      "value": "用于聊天语音输入（录音转文字）"
+    },
+    {
+      "name": "work_scheduler_desc",
+      "value": "定时检查未读提醒并刷新离线快照"
     }
   ]
 }

@@ -15,3 +15,8 @@ current_generated_files: ContextVar[list | None] = ContextVar(
 current_attachment_ids: ContextVar[tuple[int, ...]] = ContextVar(
     "current_attachment_ids", default=()
 )
+
+# 电话模式情景（chat router 设置；None 表示普通文字聊天，非 None 时系统提示附加通话口吻要求）
+current_call_scenario: ContextVar[str | None] = ContextVar(
+    "current_call_scenario", default=None
+)

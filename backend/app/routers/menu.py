@@ -16,6 +16,7 @@ from ..models.account import Account
 from ..models.dish import Dish
 from ..models.dish_order import DishOrder, DishOrderItem
 from ..services import menu_service
+from ..services.notification_service import notify_new_share, share_snapshot
 from ..sharing_utils import (
     build_access_filter,
     build_group_only_filter,
@@ -235,6 +236,27 @@ class DishResponse(BaseModel):
             created_at=dish.created_at,
             updated_at=dish.updated_at,
         )
+
+
+class MenuRecommendItem(BaseModel):
+    """单道推荐菜"""
+    dish: DishResponse
+    slot: str
+    slot_label: str
+    reason: str
+    recent: bool = False
+    excluded: bool = False
+    overlap: bool = False
+
+
+class MenuRecommendResponse(BaseModel):
+    """「今天吃什么」推荐结果"""
+    items: list[MenuRecommendItem] = Field(default_factory=list)
+    count: int
+    attempt: int
+    limited: bool = False
+    fallback: bool = False
+    message: Optional[str] = None
 
 
 class MenuOrderItemInput(BaseModel):
@@ -534,6 +556,58 @@ async def list_dishes(
     return [DishResponse.from_orm_model(dish) for dish in dishes]
 
 
+@router.get("/recommend", response_model=MenuRecommendResponse)
+async def recommend_menu(
+    count: int = Query(3, ge=1, le=menu_service.RECOMMEND_MAX_COUNT, description="推荐几道菜"),
+    attempt: int = Query(0, ge=0, le=100000, description="换一批时递增的批次号"),
+    exclude_ids: Optional[str] = Query(None, description="尽量避开的菜品ID，逗号分隔"),
+    account: Account = Depends(get_current_account),
+    db: AsyncSession = Depends(get_db),
+):
+    """「今天吃什么」：按荤素汤搭配推荐菜品，自动避开最近点过的菜"""
+    excluded: set[int] = set()
+    if exclude_ids:
+        for piece in exclude_ids.split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            try:
+                excluded.add(int(piece))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422, detail="exclude_ids 必须是逗号分隔的菜品ID"
+                ) from exc
+
+    result = await menu_service.recommend_dishes(
+        db,
+        str(account.id),
+        account.group_id,
+        count=count,
+        attempt=attempt,
+        exclude_ids=excluded,
+    )
+    items = [
+        MenuRecommendItem(
+            dish=DishResponse.from_orm_model(entry["dish"]),
+            slot=entry["slot"],
+            slot_label=entry["slot_label"],
+            reason=entry["reason"],
+            recent=bool(entry["flags"].get("recent")),
+            excluded=bool(entry["flags"].get("excluded")),
+            overlap=bool(entry["flags"].get("overlap")),
+        )
+        for entry in result["items"]
+    ]
+    return MenuRecommendResponse(
+        items=items,
+        count=result["count"],
+        attempt=result["attempt"],
+        limited=result["limited"],
+        fallback=result["fallback"],
+        message=result["message"],
+    )
+
+
 @router.post("/dishes", response_model=DishResponse)
 async def create_dish(
     data: DishCreate,
@@ -732,6 +806,7 @@ async def update_order(
     if not can_modify_item(order, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此菜单")
 
+    before_share = share_snapshot(order)
     fields = data.model_fields_set
 
     if "title" in fields:
@@ -772,6 +847,9 @@ async def update_order(
             )
 
     order.updated_at = datetime.now(timezone.utc)
+    await notify_new_share(
+        db, order, actor_id=account.id, domain="menu_order", before=before_share
+    )
     await db.commit()
     await db.refresh(order)
     items = await menu_service.fetch_order_items(db, order_id)

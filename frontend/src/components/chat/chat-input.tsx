@@ -8,7 +8,13 @@ import {
   type ClipboardEvent,
   type ChangeEvent,
 } from "react";
-import { Paperclip, Send, Image as ImageIcon, FileText } from "lucide-react";
+import {
+  Paperclip,
+  Send,
+  Image as ImageIcon,
+  FileText,
+  PhoneCall,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PendingAttachments } from "./chat-attachments";
@@ -27,6 +33,10 @@ interface ChatInputProps {
   onRemoveAttachment: (localId: string) => void;
   /** 是否还有附件在上传 */
   uploading?: boolean;
+  /** 是否显示电话模式入口（DeepSeek 语音可用时显示） */
+  callEnabled?: boolean;
+  /** 点击电话模式按钮（由聊天容器打开全屏通话界面） */
+  onStartCall?: () => void;
 }
 
 export function ChatInput({
@@ -36,6 +46,8 @@ export function ChatInput({
   onAddFiles,
   onRemoveAttachment,
   uploading = false,
+  callEnabled = false,
+  onStartCall,
 }: ChatInputProps) {
   const [message, setMessage] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -119,7 +131,16 @@ export function ChatInput({
 
   return (
     <div className="relative z-10 shrink-0">
-      <div className="border-t border-border bg-background/80 backdrop-blur-sm">
+      {/* 移动端菜单打开时压暗聊天区并拦截点击：让浮动菜单和背后的消息内容区分开，
+          点任意空白处即可关闭（桌面端保持原样） */}
+      {menuOpen && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-0 bg-black/20 md:hidden"
+          onClick={() => setMenuOpen(false)}
+        />
+      )}
+      <div className="relative z-10 border-t border-border bg-background/80 backdrop-blur-sm">
         {attachments.length > 0 && (
           <div className="px-3 pt-3 md:px-4 md:pt-4">
             <PendingAttachments
@@ -195,6 +216,7 @@ export function ChatInput({
             className="hidden"
             onChange={handleFileChange}
           />
+
           <Input
             ref={inputRef}
             value={message}
@@ -208,6 +230,21 @@ export function ChatInput({
             autoCorrect="off"
             autoCapitalize="sentences"
           />
+          {callEnabled && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={onStartCall}
+              disabled={disabled}
+              title="电话模式：和 AI 语音通话"
+              aria-label="电话模式"
+              style={{ touchAction: "manipulation" }}
+              className="h-11 w-11 md:h-11 md:w-11 shrink-0 rounded-xl text-muted-foreground hover:text-primary"
+            >
+              <PhoneCall className="h-5 w-5" />
+            </Button>
+          )}
           <Button
             onClick={() => void handleSend()}
             disabled={!canSend}

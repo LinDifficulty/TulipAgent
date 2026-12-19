@@ -39,6 +39,10 @@ export interface ChatRequest {
   message: string;
   session_id?: string;
   attachment_ids?: number[];
+  /** 电话模式：回复会被实时语音播报，服务端要求模型使用口语化短句 */
+  call_mode?: boolean;
+  /** 电话模式情景：daily / comfort / assistant / sleep */
+  call_scenario?: string;
 }
 
 export interface ChatResponse {
@@ -1837,4 +1841,687 @@ export async function saveWorkbenchPreferences(
   }
   const data = await response.json().catch(() => null);
   return Array.isArray(data?.modules) ? data.modules : [];
+}
+
+// ==================== 消息通知 API ====================
+
+/** 通知点击后的跳转信息 */
+export interface NotificationLink {
+  tab?: string;
+  module?: string;
+  session_id?: string;
+  dialog?: string;
+}
+
+export interface NotificationData {
+  id: number;
+  kind: string;
+  title: string;
+  body?: string | null;
+  link?: NotificationLink | null;
+  read: boolean;
+  read_at?: string | null;
+  created_at: string;
+}
+
+export async function getNotifications(params?: {
+  unread_only?: boolean;
+  limit?: number;
+}): Promise<NotificationData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.unread_only) searchParams.set("unread_only", "true");
+  if (params?.limit) searchParams.set("limit", String(params.limit));
+  const query = searchParams.toString();
+  const response = await authFetch(
+    `${API_BASE}/api/notifications/${query ? `?${query}` : ""}`,
+    { headers: authHeaders() }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "加载消息通知失败"));
+  }
+  return response.json();
+}
+
+export async function getUnreadNotificationCount(): Promise<number> {
+  const response = await authFetch(`${API_BASE}/api/notifications/unread-count`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error("获取未读通知数量失败");
+  const data = await response.json();
+  return Number(data?.count) || 0;
+}
+
+export async function markNotificationRead(id: number): Promise<NotificationData> {
+  const response = await authFetch(`${API_BASE}/api/notifications/${id}/read`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "标记已读失败"));
+  }
+  return response.json();
+}
+
+export async function markAllNotificationsRead(): Promise<number> {
+  const response = await authFetch(`${API_BASE}/api/notifications/read-all`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error("全部已读失败");
+  const data = await response.json();
+  return Number(data?.updated) || 0;
+}
+
+export async function clearReadNotifications(): Promise<number> {
+  const response = await authFetch(`${API_BASE}/api/notifications/read`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error("清空已读通知失败");
+  const data = await response.json();
+  return Number(data?.deleted) || 0;
+}
+
+export async function deleteNotification(id: number): Promise<void> {
+  const response = await authFetch(`${API_BASE}/api/notifications/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error("删除通知失败");
+}
+
+// ==================== 语音 API（DeepSeek ASR / TTS） ====================
+
+export interface VoiceStatus {
+  enabled: boolean;
+  asr: boolean;
+  tts: boolean;
+  voice_id: string;
+  max_audio_seconds?: number;
+}
+
+export async function getVoiceStatus(): Promise<VoiceStatus> {
+  const response = await authFetch(`${API_BASE}/api/voice/status`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error("获取语音状态失败");
+  return response.json();
+}
+
+const VOICE_TRANSCRIBE_TIMEOUT_MS = 60000;
+
+/** 上传录音（16k 单声道 WAV）并转成文字 */
+export async function transcribeVoice(
+  blob: Blob,
+  signal?: AbortSignal
+): Promise<{ text: string; duration_ms: number }> {
+  const formData = new FormData();
+  formData.append("file", blob, "voice.wav");
+
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, VOICE_TRANSCRIBE_TIMEOUT_MS);
+  const forwardAbort = () => controller.abort();
+  signal?.addEventListener("abort", forwardAbort);
+
+  try {
+    const response = await authFetch(`${API_BASE}/api/voice/transcribe`, {
+      method: "POST",
+      headers,
+      body: formData,
+      signal: controller.signal,
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.message === "认证已过期，请重新登录") {
+        throw error;
+      }
+      if (timedOut) throw new Error("语音识别超时，请检查网络后重试");
+      if (signal?.aborted) throw new DOMException("已取消", "AbortError");
+      throw new Error("网络连接失败，请检查网络后重试");
+    });
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      let err: unknown = {};
+      try {
+        err = text ? JSON.parse(text) : {};
+      } catch {
+        err = {};
+      }
+      throw new Error(
+        extractErrorDetail(err, `语音识别失败（HTTP ${response.status}）`)
+      );
+    }
+    return response.json();
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+/** 把文字合成语音，返回 WAV 音频 Blob */
+export async function synthesizeVoice(
+  text: string,
+  voiceId?: string
+): Promise<Blob> {
+  const response = await authFetch(`${API_BASE}/api/voice/tts`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ text, ...(voiceId ? { voice_id: voiceId } : {}) }),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "语音合成失败，请稍后再试"));
+  }
+  return response.blob();
+}
+
+export interface VoiceTtsFinishEvent {
+  code: string;
+  message: string;
+}
+
+export interface VoiceTtsStreamHandlers {
+  /** 服务端转发的 24kHz / 16-bit / 单声道 PCM 原始音频帧 */
+  onAudio?: (pcm: ArrayBuffer) => void;
+  /** 上游合成完成（code === "success" 表示正常结束） */
+  onFinish?: (result: VoiceTtsFinishEvent) => void;
+  /** 连接或合成失败（同一次连接只会回调一次） */
+  onError?: (message: string) => void;
+}
+
+export interface VoiceTtsStream {
+  /** 追加一段待朗读文字（可与 AI 流式输出同步发送） */
+  sendText(text: string): void;
+  /** 告知服务端本轮文字结束，等待剩余音频与 finish 事件 */
+  finishText(): void;
+  /** 立即关闭连接（打断/挂断） */
+  close(): void;
+  readonly closed: boolean;
+}
+
+function resolveVoiceTtsWsUrl(): string {
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "http://localhost:8000";
+  const configured = (API_BASE || "").trim();
+  const base =
+    configured && /^https?:\/\//i.test(configured)
+      ? configured
+      : configured.startsWith("/")
+        ? `${origin}${configured}`
+        : origin;
+  const wsBase = base
+    .replace(/\/+$/, "")
+    .replace(/^http:/i, "ws:")
+    .replace(/^https:/i, "wss:");
+  return `${wsBase}/api/voice/tts/ws`;
+}
+
+/**
+ * 建立电话模式流式 TTS 连接（浏览器 WebSocket ↔ 后端代理 ↔ DeepSeek TTS WebSocket）。
+ * 连接建立后的第一条消息携带登录 token 完成鉴权；发送的文字分段会被实时合成，
+ * 音频以 PCM 帧回调给调用方边收边播。
+ */
+export function createVoiceTtsStream(
+  voiceId: string | undefined,
+  handlers: VoiceTtsStreamHandlers
+): VoiceTtsStream {
+  const WS_CTOR = typeof window !== "undefined" ? window.WebSocket : undefined;
+  if (!WS_CTOR) throw new Error("当前环境不支持流式语音");
+
+  const ws = new WS_CTOR(resolveVoiceTtsWsUrl());
+  ws.binaryType = "arraybuffer";
+
+  let opened = false;
+  let closed = false;
+  let finished = false;
+  let errored = false;
+  const pending: string[] = [];
+
+  const flush = () => {
+    if (!opened || closed) return;
+    while (pending.length > 0) {
+      const payload = pending.shift();
+      if (payload === undefined) break;
+      try {
+        ws.send(payload);
+      } catch {
+        // 连接已断开，交给 onclose/onerror 处理
+      }
+    }
+  };
+
+  const emitError = (message: string) => {
+    if (errored || finished) return;
+    errored = true;
+    handlers.onError?.(message);
+  };
+
+  ws.onopen = () => {
+    opened = true;
+    try {
+      ws.send(
+        JSON.stringify({
+          token: getToken() || "",
+          ...(voiceId ? { voice_id: voiceId } : {}),
+        })
+      );
+    } catch {
+      emitError("语音合成连接失败，请稍后再试");
+      return;
+    }
+    flush();
+  };
+
+  ws.onmessage = (event: MessageEvent) => {
+    if (closed) return;
+    if (event.data instanceof ArrayBuffer) {
+      handlers.onAudio?.(event.data);
+      return;
+    }
+    if (typeof event.data === "string") {
+      let data: unknown;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!data || typeof data !== "object") return;
+      const payload = data as { event?: string; code?: string; message?: string };
+      if (payload.event === "finish") {
+        finished = true;
+        closed = true;
+        handlers.onFinish?.({
+          code: String(payload.code || "success"),
+          message: String(payload.message || ""),
+        });
+      } else if (payload.event === "error") {
+        emitError(String(payload.message || "语音合成失败，请稍后再试"));
+      }
+    }
+  };
+
+  ws.onerror = () => {
+    emitError("语音合成连接失败，请稍后再试");
+  };
+
+  ws.onclose = () => {
+    if (!finished && !closed) {
+      emitError("语音合成连接已断开，请稍后再试");
+    }
+    closed = true;
+  };
+
+  const send = (payload: unknown) => {
+    if (closed) return;
+    const text = JSON.stringify(payload);
+    if (!opened) {
+      pending.push(text);
+      return;
+    }
+    try {
+      ws.send(text);
+    } catch {
+      emitError("语音合成连接已断开，请稍后再试");
+    }
+  };
+
+  return {
+    sendText(text: string) {
+      if (!text) return;
+      send({ event: "text", text });
+    },
+    finishText() {
+      send({ event: "finish_text" });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      pending.length = 0;
+      try {
+        ws.close();
+      } catch {
+        // 忽略关闭异常
+      }
+    },
+    get closed() {
+      return closed;
+    },
+  };
+}
+
+// ==================== 家庭小馆：今天吃什么推荐 ====================
+
+export interface MenuRecommendationItem {
+  dish: DishData;
+  slot: string;
+  slot_label: string;
+  reason: string;
+  recent?: boolean;
+  excluded?: boolean;
+  overlap?: boolean;
+}
+
+export interface MenuRecommendationResult {
+  items: MenuRecommendationItem[];
+  count: number;
+  attempt: number;
+  limited: boolean;
+  fallback: boolean;
+  message?: string | null;
+}
+
+export async function getMenuRecommendation(params?: {
+  count?: number;
+  attempt?: number;
+  excludeIds?: number[];
+}): Promise<MenuRecommendationResult> {
+  const searchParams = new URLSearchParams();
+  if (params?.count) searchParams.set("count", String(params.count));
+  if (params?.attempt) searchParams.set("attempt", String(params.attempt));
+  if (params?.excludeIds && params.excludeIds.length > 0) {
+    searchParams.set("exclude_ids", params.excludeIds.join(","));
+  }
+  const query = searchParams.toString();
+  const response = await authFetch(
+    `${API_BASE}/api/menu/recommend${query ? `?${query}` : ""}`,
+    { headers: authHeaders() }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(menuApiError(err, "获取推荐失败"));
+  }
+  return response.json();
+}
+
+// ==================== 愿望 / 礼物清单 API（默认不共享，可选指定共享） ====================
+
+export interface WishItemData {
+  id: number;
+  title: string;
+  description?: string | null;
+  url?: string | null;
+  price?: number | null;
+  category: string; // wish=心愿, gift=礼物
+  status: string; // wanted=想要, planned=已准备, received=已实现
+  scope: string; // personal=不共享（仅自己可见）, shared=指定共享
+  shared_with: string[];
+  created_by: string;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface WishInput {
+  title: string;
+  description?: string | null;
+  url?: string | null;
+  price?: number | null;
+  category?: string;
+  status?: string;
+  scope?: string;
+  shared_with?: string[];
+}
+
+export async function getWishes(params?: {
+  status?: string;
+  category?: string;
+}): Promise<WishItemData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.status) searchParams.set("status", params.status);
+  if (params?.category) searchParams.set("category", params.category);
+  const query = searchParams.toString();
+  const response = await authFetch(
+    `${API_BASE}/api/wishes/${query ? `?${query}` : ""}`,
+    { headers: authHeaders() }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "加载愿望清单失败"));
+  }
+  return response.json();
+}
+
+export async function createWish(data: WishInput): Promise<WishItemData> {
+  const response = await authFetch(`${API_BASE}/api/wishes/`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "创建愿望失败"));
+  }
+  return response.json();
+}
+
+export async function updateWish(
+  id: number,
+  data: Partial<WishInput>
+): Promise<WishItemData> {
+  const response = await authFetch(`${API_BASE}/api/wishes/${id}`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "更新愿望失败"));
+  }
+  return response.json();
+}
+
+export async function updateWishStatus(
+  id: number,
+  status: string
+): Promise<WishItemData> {
+  const response = await authFetch(`${API_BASE}/api/wishes/${id}/status`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ status }),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "更新状态失败"));
+  }
+  return response.json();
+}
+
+export async function deleteWish(id: number): Promise<void> {
+  const response = await authFetch(`${API_BASE}/api/wishes/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "删除愿望失败"));
+  }
+}
+
+// ==================== 全局搜索 API ====================
+
+export interface SearchResultItem {
+  id: number;
+  title: string;
+  subtitle?: string | null;
+  snippet?: string | null;
+  link?: NotificationLink | null;
+}
+
+export interface SearchResultGroup {
+  domain: string;
+  label: string;
+  items: SearchResultItem[];
+  has_more: boolean;
+}
+
+export interface SearchResponse {
+  query: string;
+  groups: SearchResultGroup[];
+}
+
+export async function globalSearch(
+  query: string,
+  limit = 5,
+  signal?: AbortSignal
+): Promise<SearchResponse> {
+  const searchParams = new URLSearchParams({ q: query, limit: String(limit) });
+  const response = await authFetch(
+    `${API_BASE}/api/search?${searchParams.toString()}`,
+    { headers: authHeaders(), signal }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "搜索失败，请稍后再试"));
+  }
+  return response.json();
+}
+
+// ==================== 长期记忆 API ====================
+
+export type MemoryCategory = "user_fact" | "important_date" | "decision" | "habit";
+
+export interface MemoryData {
+  id: number;
+  content: string;
+  category: MemoryCategory;
+  keywords?: string | null;
+  account_id: number;
+  created_at: string;
+  last_used_at?: string | null;
+}
+
+export async function getMemories(params?: {
+  category?: string;
+  q?: string;
+}): Promise<MemoryData[]> {
+  const searchParams = new URLSearchParams();
+  if (params?.category) searchParams.set("category", params.category);
+  if (params?.q) searchParams.set("q", params.q);
+  const query = searchParams.toString();
+  const response = await authFetch(
+    `${API_BASE}/api/memories/${query ? `?${query}` : ""}`,
+    { headers: authHeaders() }
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "加载长期记忆失败"));
+  }
+  return response.json();
+}
+
+export async function createMemory(data: {
+  content: string;
+  category?: MemoryCategory;
+  keywords?: string | null;
+}): Promise<MemoryData> {
+  const response = await authFetch(`${API_BASE}/api/memories/`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "保存记忆失败"));
+  }
+  return response.json();
+}
+
+export async function updateMemory(
+  id: number,
+  data: {
+    content?: string;
+    category?: MemoryCategory;
+    keywords?: string | null;
+  }
+): Promise<MemoryData> {
+  const response = await authFetch(`${API_BASE}/api/memories/${id}`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify(data),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "更新记忆失败"));
+  }
+  return response.json();
+}
+
+export async function deleteMemory(id: number): Promise<void> {
+  const response = await authFetch(`${API_BASE}/api/memories/${id}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "删除记忆失败"));
+  }
+}
+
+// ==================== 离线快照 API ====================
+
+export interface OfflineSnapshotEvent {
+  id: number;
+  title: string;
+  start_time: string;
+  end_time?: string | null;
+  all_day: boolean;
+}
+
+export interface OfflineSnapshot {
+  generated_at: string;
+  account_nickname: string;
+  events: OfflineSnapshotEvent[];
+  todos: Array<{ id: number; title: string; due_date?: string | null; priority: string }>;
+  anniversaries: Array<{
+    id: number;
+    title: string;
+    date: string;
+    days_until: number;
+    countdown_label: string;
+    label?: string | null;
+  }>;
+  tasks: Array<{
+    id: number;
+    content: string;
+    priority: string;
+    progress: number;
+    end_date?: string | null;
+  }>;
+  shopping: Array<{ id: number; name: string; category: string }>;
+  wishes: Array<{
+    id: number;
+    title: string;
+    category: string;
+    status: string;
+    price?: number | null;
+  }>;
+  dishes: Array<{ id: number; name: string; category: string }>;
+  notifications: Array<{
+    id: number;
+    kind: string;
+    title: string;
+    body?: string | null;
+    link?: NotificationLink | null;
+    created_at?: string | null;
+  }>;
+  memories: Array<{ id: number; content: string; category: string }>;
+}
+
+export async function getOfflineSnapshot(
+  signal?: AbortSignal
+): Promise<OfflineSnapshot> {
+  const response = await authFetch(`${API_BASE}/api/offline/snapshot`, {
+    headers: authHeaders(),
+    signal,
+  });
+  if (!response.ok) throw new Error("同步离线快照失败");
+  return response.json();
 }

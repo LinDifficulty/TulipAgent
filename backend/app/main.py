@@ -8,7 +8,9 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import get_settings, ensure_data_dirs
 from .database import init_db, close_db, async_session_factory
-from .routers import chat_router, events_router, todos_router, packages_router, anniversaries_router, work_logs_router, rentals_router, tasks_router, llm_router, auth_router, admin_router, memory_router, shopping_router, menu_router, app_update_router, workbench_router
+from .routers import chat_router, events_router, todos_router, anniversaries_router, work_logs_router, rentals_router, tasks_router, llm_router, auth_router, admin_router, memory_router, shopping_router, menu_router, app_update_router, workbench_router, notifications_router, wishes_router, voice_router, search_router, offline_router
+# 快递功能已停用（注释掉 packages_router，文件保留以便恢复）
+# from .routers import packages_router
 from .services.scheduler import start_scheduler, stop_scheduler
 from .models.account import Account
 from .models.group import UserGroup
@@ -85,7 +87,8 @@ def create_app() -> FastAPI:
     app.include_router(chat_router)
     app.include_router(events_router)
     app.include_router(todos_router)
-    app.include_router(packages_router)
+    # 快递功能已停用：不注册 /api/packages 路由
+    # app.include_router(packages_router)
     app.include_router(anniversaries_router)
     app.include_router(work_logs_router)
     app.include_router(rentals_router)
@@ -96,6 +99,11 @@ def create_app() -> FastAPI:
     app.include_router(menu_router)
     app.include_router(app_update_router)
     app.include_router(workbench_router)
+    app.include_router(notifications_router)
+    app.include_router(wishes_router)
+    app.include_router(voice_router)
+    app.include_router(search_router)
+    app.include_router(offline_router)
 
     # 静态文件：菜品图片等上传内容
     Path(settings.FILES_DIR).mkdir(parents=True, exist_ok=True)

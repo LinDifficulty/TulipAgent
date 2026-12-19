@@ -11,12 +11,16 @@ import {
 import { ChatMessage, Message } from "./chat-message";
 import type { ThinkingPhase } from "./chat-thinking";
 import { ChatInput } from "./chat-input";
+import { CallOverlay, type CallTurnResult } from "./call-overlay";
 import {
   streamChatMessage,
   getWelcomeMessage,
   getConversation,
   uploadChatAttachment,
+  getVoiceStatus,
+  synthesizeVoice,
   type ChatAttachmentInfo,
+  type VoiceStatus,
 } from "@/lib/api";
 import {
   MAX_CHAT_ATTACHMENTS,
@@ -69,6 +73,15 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
   const streamStartedAtRef = useRef<number | null>(null);
   const prevMessageCountRef = useRef(0);
   const lastAutoScrollRef = useRef(0);
+
+  // ===== 语音能力（DeepSeek ASR 电话模式 / TTS 播报回复） =====
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [callOpen, setCallOpen] = useState(false);
+  const [ttsLoadingId, setTtsLoadingId] = useState<string | null>(null);
+  const [ttsPlayingId, setTtsPlayingId] = useState<string | null>(null);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsUrlRef = useRef<string | null>(null);
+  const ttsSeqRef = useRef(0);
 
   /** 同步更新 pending 状态与 ref，保证异步上传回调和卸载清理都能拿到最新值 */
   const updatePending = useCallback(
@@ -194,6 +207,116 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
       ]);
     }
   }, []);
+
+  /** 停止当前语音播报（并让进行中的合成请求失效） */
+  const stopTts = useCallback(() => {
+    ttsSeqRef.current += 1;
+    const audio = ttsAudioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+      } catch {
+        // 忽略
+      }
+      audio.onended = null;
+      audio.onerror = null;
+      audio.src = "";
+      ttsAudioRef.current = null;
+    }
+    if (ttsUrlRef.current) {
+      URL.revokeObjectURL(ttsUrlRef.current);
+      ttsUrlRef.current = null;
+    }
+    setTtsLoadingId(null);
+    setTtsPlayingId(null);
+  }, []);
+
+  /** 播报 / 停止播报某条助手回复 */
+  const toggleSpeak = useCallback(
+    async (message: Message) => {
+      if (ttsPlayingId === message.id || ttsLoadingId === message.id) {
+        stopTts();
+        return;
+      }
+      stopTts();
+      const seq = ++ttsSeqRef.current;
+      setTtsLoadingId(message.id);
+      try {
+        const blob = await synthesizeVoice(message.content);
+        if (ttsSeqRef.current !== seq || !mountedRef.current) return;
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        ttsAudioRef.current = audio;
+        ttsUrlRef.current = url;
+        audio.onended = () => {
+          if (ttsAudioRef.current === audio) stopTts();
+        };
+        audio.onerror = () => {
+          if (ttsAudioRef.current === audio) {
+            showToast("语音播报失败，请稍后再试", "error");
+            stopTts();
+          }
+        };
+        await audio.play();
+        if (ttsSeqRef.current !== seq) {
+          try {
+            audio.pause();
+          } catch {
+            // 忽略
+          }
+          return;
+        }
+        setTtsLoadingId(null);
+        setTtsPlayingId(message.id);
+      } catch (error) {
+        if (ttsSeqRef.current !== seq) return;
+        setTtsLoadingId(null);
+        showToast(errorMessage(error, "语音播报失败，请稍后再试"), "error", 4000);
+      }
+    },
+    [stopTts, ttsLoadingId, ttsPlayingId]
+  );
+
+  // 查询语音能力；失败时保持隐藏语音按钮
+  useEffect(() => {
+    let cancelled = false;
+    getVoiceStatus()
+      .then((status) => {
+        if (!cancelled) setVoiceStatus(status);
+      })
+      .catch(() => {
+        // 旧后端或探测失败：不显示语音入口
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 切换会话时停止播报
+  /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    stopTts();
+  }, [sessionId, stopTts]);
+  /* eslint-enable react-hooks/set-state-in-effect */
+
+  // 卸载时停止播报并释放音频地址
+  useEffect(() => {
+    return () => {
+      stopTts();
+      const audio = ttsAudioRef.current;
+      if (audio) {
+        try {
+          audio.pause();
+        } catch {
+          // 忽略
+        }
+      }
+      if (ttsUrlRef.current) {
+        URL.revokeObjectURL(ttsUrlRef.current);
+        ttsUrlRef.current = null;
+      }
+    };
+  }, [stopTts]);
 
   // 加载会话消息
   const loadSession = useCallback(
@@ -420,6 +543,8 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
       .map((item) => item.uploaded!);
     const text = content.trim();
     if (!text && uploaded.length === 0) return false;
+    // 发送新消息时停止之前的语音播报
+    stopTts();
 
     const userMessage: Message = {
       id: uuidv4(),
@@ -560,6 +685,46 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
     }
   };
 
+  /** 电话模式完成一轮对话：把用户语音转写文字和 AI 回复写入消息列表并同步会话 */
+  const handleCallTurnComplete = useCallback(
+    (turn: CallTurnResult) => {
+      const userMessage: Message = {
+        id: uuidv4(),
+        role: "user",
+        content: turn.userText,
+        timestamp: new Date(),
+      };
+      const assistantMessage: Message = {
+        id: uuidv4(),
+        role: "assistant",
+        content: turn.assistantText,
+        timestamp: new Date(),
+        thinking: turn.reasoning || undefined,
+        thinkingMs: turn.reasoningMs ?? undefined,
+        phase: "done",
+      };
+      jumpToBottomRef.current = true;
+      setMessages((prev) => [...prev, userMessage, assistantMessage]);
+
+      const finalSessionId = turn.sessionId;
+      if (finalSessionId && finalSessionId !== sessionId) {
+        // 标记为已加载，避免 page 更新 sessionId 后重新拉取并覆盖当前消息
+        loadedSessionRef.current = finalSessionId;
+        onSessionChange(finalSessionId);
+        if (typeof window !== "undefined") {
+          localStorage.setItem(STORAGE_KEY, finalSessionId);
+        }
+      }
+    },
+    [sessionId, onSessionChange]
+  );
+
+  /** 打开电话模式：先停掉聊天区正在播放的语音播报 */
+  const handleStartCall = useCallback(() => {
+    stopTts();
+    setCallOpen(true);
+  }, [stopTts]);
+
   const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
@@ -600,6 +765,8 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
   };
 
   const uploading = pending.some((item) => item.status === "uploading");
+  const voiceEnabled = !!(voiceStatus?.enabled && voiceStatus.asr);
+  const ttsEnabled = !!(voiceStatus?.enabled && voiceStatus.tts);
   // 流式回复时由消息里的思考面板承担加载态，不再显示额外的打字指示器
   const hasStreamingReply = messages.some(
     (message) =>
@@ -626,7 +793,19 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
             className="animate-fade-in-up"
             style={{ animationDelay: `${Math.min(i * 50, 250)}ms` }}
           >
-            <ChatMessage message={message} onMediaLoad={scrollIfNearBottom} />
+            <ChatMessage
+              message={message}
+              onMediaLoad={scrollIfNearBottom}
+              canSpeak={ttsEnabled}
+              speechState={
+                ttsPlayingId === message.id
+                  ? "playing"
+                  : ttsLoadingId === message.id
+                    ? "loading"
+                    : "idle"
+              }
+              onToggleSpeech={() => void toggleSpeak(message)}
+            />
           </div>
         ))}
 
@@ -678,6 +857,16 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
         onAddFiles={addFiles}
         onRemoveAttachment={removeAttachment}
         uploading={uploading}
+        callEnabled={voiceEnabled}
+        onStartCall={handleStartCall}
+      />
+
+      <CallOverlay
+        open={callOpen}
+        onClose={() => setCallOpen(false)}
+        sessionId={sessionId}
+        voiceStatus={voiceStatus}
+        onTurnComplete={handleCallTurnComplete}
       />
     </div>
   );

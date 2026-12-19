@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str = ""
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     DEEPSEEK_MODEL: str = "deepseek-flash"
+    # 电话模式专用模型：强制非思考模式（thinking disabled），默认使用最快的 deepseek-flash
+    DEEPSEEK_CALL_MODEL: str = "deepseek-flash"
 
     # 联网搜索（DeepSeek 官方 Search / Fetch API，与模型共用 API Key）
     # 文档：https://api-docs.deepseek.com/zh-cn/guides/search/
@@ -43,6 +45,15 @@ class Settings(BaseSettings):
     WEB_SEARCH_TIMEOUT: int = 25           # 单次请求超时（秒）
     WEB_SEARCH_CONTENT_CHARS: int = 2500   # 单条结果正文截断（字符）
     WEB_SEARCH_TOTAL_CHARS: int = 14000    # 注入模型的结果总字符上限
+
+    # 语音（DeepSeek 官方 ASR / TTS API，与模型共用 API Key）
+    # 文档：https://api-docs.deepseek.com/zh-cn/guides/asr/ 与 /tts/
+    VOICE_ENABLED: bool = True
+    # 留空沿用 DEEPSEEK_BASE_URL；代理不支持 /v1/tools/* 时单独指向官方地址
+    DEEPSEEK_VOICE_BASE_URL: str = ""
+    VOICE_TIMEOUT: int = 60                # 单次请求超时（秒）
+    VOICE_TTS_MAX_CHARS: int = 1000        # 单次播报清洗后的最大字符数（官方计费上限 10000，中文算 2）
+    DEEPSEEK_TTS_VOICE: str = "stella"     # 默认音色：stella（女声）/ tide（男声）
 
     # 本地模型配置 (Ollama)
     OLLAMA_BASE_URL: str = "http://localhost:11434"
@@ -73,8 +84,10 @@ class Settings(BaseSettings):
 
     # 定时任务配置
     SCHEDULER_TIMEZONE: str = "Asia/Shanghai"
+    # 到期提醒扫描（日程 / 待办 / 纪念日 / 工作任务 → 站内通知）
+    NOTIFICATION_SCAN_INTERVAL_SECONDS: int = 60
 
-    # 快递100 API 配置
+    # 快递100 API 配置（快递功能已停用，配置保留以便日后恢复）
     KUAIDI100_CUSTOMER: str = ""
     KUAIDI100_KEY: str = ""
 

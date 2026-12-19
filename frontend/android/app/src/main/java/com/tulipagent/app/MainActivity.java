@@ -2,6 +2,8 @@ package com.tulipagent.app;
 
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
@@ -14,15 +16,20 @@ import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
 
+import org.json.JSONObject;
+
 public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         // 本地 Capacitor 插件必须在 super.onCreate 之前注册
         registerPlugin(AppUpdaterPlugin.class);
+        registerPlugin(LocalNotifyPlugin.class);
         super.onCreate(savedInstanceState);
 
         setupDownloadListener();
+        NativeNotifier.ensureChannel(this);
+        handleNotificationIntent(getIntent());
 
         // 接管系统返回键（含全面屏手势返回）：
         // 1. 先交给 Web（关闭弹窗 / 逐级返回页面）；
@@ -108,6 +115,41 @@ public class MainActivity extends BridgeActivity {
             name = name.substring(0, 120);
         }
         return name;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleNotificationIntent(intent);
+    }
+
+    /**
+     * 用户点击系统本地通知打开 App 时，通知里可能带有 link（JSON 字符串）。
+     * 先写入 SharedPreferences 的 pending_link（冷启动时由网页加载后读取并清空），
+     * 同时如果页面已经加载，直接派发 window 事件让前端立刻跳转。
+     */
+    private void handleNotificationIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String link = intent.getStringExtra(NativeNotifier.EXTRA_LINK);
+        if (link == null || link.isEmpty()) {
+            return;
+        }
+        intent.removeExtra(NativeNotifier.EXTRA_LINK);
+        SharedPreferences prefs = NativeNotifier.prefs(this);
+        prefs.edit().putString(NativeNotifier.KEY_PENDING_LINK, link).apply();
+
+        Bridge bridge = getBridge();
+        WebView webView = bridge != null ? bridge.getWebView() : null;
+        if (webView == null) {
+            return;
+        }
+        String js = "(function(){try{window.dispatchEvent(new CustomEvent('tulip:open-notification-link',{detail:"
+                + JSONObject.quote(link)
+                + "}));}catch(e){}})()";
+        webView.evaluateJavascript(js, null);
     }
 
     private void handleWebBack() {

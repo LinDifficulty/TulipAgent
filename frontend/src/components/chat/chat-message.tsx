@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { chatFileUrl, type ChatAttachmentInfo } from "@/lib/api";
 import { ChatAttachments } from "./chat-attachments";
 import { ChatThinking, type ThinkingPhase } from "./chat-thinking";
-import { User, Bot } from "lucide-react";
+import { User, Bot, Volume2, Square, Loader2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -29,6 +29,12 @@ interface ChatMessageProps {
   message: Message;
   /** 图片加载完成后通知列表（用于保持滚动贴底） */
   onMediaLoad?: () => void;
+  /** 是否显示语音播报按钮（DeepSeek TTS 可用时） */
+  canSpeak?: boolean;
+  /** 当前消息的语音播报状态 */
+  speechState?: "idle" | "loading" | "playing";
+  /** 点击播报 / 停止播报 */
+  onToggleSpeech?: () => void;
 }
 
 const markdownComponents: Components = {
@@ -150,13 +156,22 @@ const markdownComponents: Components = {
   ),
 };
 
-export function ChatMessage({ message, onMediaLoad }: ChatMessageProps) {
+export function ChatMessage({
+  message,
+  onMediaLoad,
+  canSpeak = false,
+  speechState = "idle",
+  onToggleSpeech,
+}: ChatMessageProps) {
   const isUser = message.role === "user";
   const showThinking =
     !isUser &&
     (!!message.thinking?.trim() || message.phase === "thinking");
   // 思考阶段还没有答案时，不显示空的回复气泡
   const showBubble = isUser || !!message.content || message.phase !== "thinking";
+  const finished = message.phase !== "thinking" && message.phase !== "answering";
+  const showSpeakButton =
+    !isUser && canSpeak && finished && !!message.content.trim() && !!onToggleSpeech;
 
   return (
     <div
@@ -250,17 +265,58 @@ export function ChatMessage({ message, onMediaLoad }: ChatMessageProps) {
           </div>
         )}
 
-        <span
+        <div
           className={cn(
-            "text-[10px] md:text-[11px] text-muted-foreground/60 px-2 font-normal tabular-nums",
-            isUser ? "pr-3" : "pl-3"
+            "flex items-center gap-1",
+            isUser ? "flex-row-reverse pr-2" : "flex-row pl-2"
           )}
         >
-          {message.timestamp.toLocaleTimeString("zh-CN", {
-            hour: "2-digit",
-            minute: "2-digit",
-          })}
-        </span>
+          <span className="text-[10px] md:text-[11px] text-muted-foreground/60 px-1 font-normal tabular-nums">
+            {message.timestamp.toLocaleTimeString("zh-CN", {
+              hour: "2-digit",
+              minute: "2-digit",
+            })}
+          </span>
+          {showSpeakButton && (
+            <button
+              type="button"
+              onClick={onToggleSpeech}
+              disabled={speechState === "loading"}
+              title={
+                speechState === "playing"
+                  ? "停止播报"
+                  : speechState === "loading"
+                    ? "正在合成语音…"
+                    : "语音播报这条回复"
+              }
+              aria-label={
+                speechState === "playing" ? "停止播报" : "语音播报这条回复"
+              }
+              className={cn(
+                "inline-flex items-center gap-1 h-6 px-2 rounded-full text-[10px] md:text-[11px] font-medium transition-colors disabled:cursor-default",
+                speechState === "playing"
+                  ? "text-primary bg-primary/10"
+                  : "text-muted-foreground/70 hover:text-primary hover:bg-primary/10"
+              )}
+              style={{ touchAction: "manipulation" }}
+            >
+              {speechState === "loading" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : speechState === "playing" ? (
+                <Square className="h-3 w-3 fill-current" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {speechState === "playing"
+                  ? "停止"
+                  : speechState === "loading"
+                    ? "合成中"
+                    : "播报"}
+              </span>
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

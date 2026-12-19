@@ -17,10 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..agent.graph import get_agent_graph
 from ..agent.message_utils import content_to_text, prune_image_blocks
-from ..agent.prompts import WELCOME_MESSAGE
+from ..agent.prompts import WELCOME_MESSAGE, resolve_call_scenario
 from ..agent.context import (
     current_account_id,
     current_attachment_ids,
+    current_call_scenario,
     current_generated_files,
     current_group_id,
     current_is_admin,
@@ -62,6 +63,9 @@ class ChatRequest(BaseModel):
     message: str = ""
     session_id: str | None = None
     attachment_ids: list[int] = Field(default_factory=list)
+    # 电话模式：回复会被实时语音播报，要求模型用口语化短句回答
+    call_mode: bool = False
+    call_scenario: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -312,6 +316,9 @@ async def send_message(
     current_is_admin.set(account.role == "admin")
     current_generated_files.set([])
     current_attachment_ids.set(tuple(att.id for att in attachments))
+    current_call_scenario.set(
+        resolve_call_scenario(request.call_mode, request.call_scenario)
+    )
 
     # 调用 Agent（传递账户信息用于组过滤）
     try:
@@ -400,6 +407,7 @@ async def stream_message(
     attachment_snapshots = (
         [attachment_to_snapshot(att) for att in attachments] or None
     )
+    call_scenario = resolve_call_scenario(request.call_mode, request.call_scenario)
 
     async def event_stream():
         # 工具通过 contextvars 读取账户信息；在生成器自己的上下文里设置
@@ -408,6 +416,7 @@ async def stream_message(
         current_is_admin.set(account.role == "admin")
         current_generated_files.set([])
         current_attachment_ids.set(tuple(att.id for att in attachments))
+        current_call_scenario.set(call_scenario)
 
         yield sse_event({"type": "meta", "session_id": session_id})
 

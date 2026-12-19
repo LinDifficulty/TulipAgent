@@ -16,6 +16,7 @@ from ..sharing_utils import (
     build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
+from ..services.notification_service import notify_new_share, share_snapshot
 
 router = APIRouter(prefix="/api/shopping", tags=["shopping"])
 
@@ -126,6 +127,8 @@ async def create_item(
         group_id=account.group_id if (data.scope == "shared" and not data.shared_with) else None,
     )
     db.add(item)
+    await db.flush()
+    await notify_new_share(db, item, actor_id=account.id, domain="shopping")
     await db.commit()
     await db.refresh(item)
     return ShoppingItemResponse.from_orm_model(item)
@@ -185,6 +188,8 @@ async def update_item(
     if not is_owner and not is_admin:
         raise HTTPException(status_code=403, detail="无权修改此购物清单项")
 
+    before_share = share_snapshot(item)
+
     if data.name is not None:
         item.name = data.name
     if data.notes is not None:
@@ -204,6 +209,9 @@ async def update_item(
     )
 
     item.updated_at = datetime.now(timezone.utc)
+    await notify_new_share(
+        db, item, actor_id=account.id, domain="shopping", before=before_share
+    )
     await db.commit()
     await db.refresh(item)
     return ShoppingItemResponse.from_orm_model(item)

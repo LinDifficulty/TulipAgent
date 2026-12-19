@@ -5,8 +5,9 @@ import {
   Gift,
   Home,
   ListTodo,
-  Package,
+  // Package, // 快递功能已停用
   ShoppingCart,
+  Sparkles,
   Utensils,
   type LucideIcon,
 } from "lucide-react";
@@ -14,12 +15,13 @@ import {
 export type WorkModuleKey =
   | "events"
   | "todos"
-  | "packages"
+  // | "packages" // 快递功能已停用
   | "anniversaries"
   | "worklogs"
   | "rentals"
   | "tasks"
   | "shopping"
+  | "wishes"
   | "menu";
 
 export interface WorkModuleDefinition {
@@ -49,14 +51,14 @@ export const WORK_MODULES: WorkModuleDefinition[] = [
     color: "text-purple-600 dark:text-purple-400",
     bg: "bg-purple-100 dark:bg-purple-900/40",
   },
-  {
-    key: "packages",
-    label: "快递追踪",
-    description: "追踪包裹状态，自动识别快递公司",
-    icon: Package,
-    color: "text-indigo-600 dark:text-indigo-400",
-    bg: "bg-indigo-100 dark:bg-indigo-900/40",
-  },
+  // { // 快递功能已停用（保留组件与接口以便日后恢复）
+  //   key: "packages",
+  //   label: "快递追踪",
+  //   description: "追踪包裹状态，自动识别快递公司",
+  //   icon: Package,
+  //   color: "text-indigo-600 dark:text-indigo-400",
+  //   bg: "bg-indigo-100 dark:bg-indigo-900/40",
+  // },
   {
     key: "anniversaries",
     label: "纪念日",
@@ -96,6 +98,14 @@ export const WORK_MODULES: WorkModuleDefinition[] = [
     icon: ShoppingCart,
     color: "text-emerald-600 dark:text-emerald-400",
     bg: "bg-emerald-100 dark:bg-emerald-900/40",
+  },
+  {
+    key: "wishes",
+    label: "愿望清单",
+    description: "记录想要的礼物和心愿，默认不共享，也可指定共享给 TA",
+    icon: Sparkles,
+    color: "text-pink-600 dark:text-pink-400",
+    bg: "bg-pink-100 dark:bg-pink-900/40",
   },
   {
     key: "menu",

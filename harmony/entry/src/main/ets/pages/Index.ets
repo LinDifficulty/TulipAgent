@@ -1,9 +1,10 @@
-import { common } from '@kit.AbilityKit';
+import { common, abilityAccessCtrl, Permissions, PermissionRequestResult } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { TulipNativeBridge } from '../common/TulipNativeBridge';
 
 // 与 Android 端保持一致的站点地址；切换到 HTTPS 域名后同步修改这里
 const APP_URL: string = 'http://47.93.205.87/';
@@ -14,8 +15,62 @@ const TAG: string = 'TulipAgent';
 @Component
 struct Index {
   controller: webview.WebviewController = new webview.WebviewController();
+  private nativeBridge: TulipNativeBridge = new TulipNativeBridge();
+  // 点击系统通知打开 App 时由 EntryAbility 写入的待处理跳转链接
+  @StorageLink('pendingLink') @Watch('onPendingLinkChanged') pendingLink: string = '';
   @State loadError: boolean = false;
   @State isLoading: boolean = true;
+
+  aboutToAppear(): void {
+    this.nativeBridge.setContext(this.getAbilityContext());
+  }
+
+  onPendingLinkChanged(): void {
+    const link = this.pendingLink;
+    if (link.length === 0) {
+      return;
+    }
+    this.dispatchNotificationLink(link);
+  }
+
+  // 把通知跳转链接派发给网页（页面里的 window 监听器会负责跳转到对应模块）
+  private dispatchNotificationLink(link: string): void {
+    try {
+      const js = "(function(){try{window.dispatchEvent(new CustomEvent('tulip:open-notification-link',{detail:"
+        + JSON.stringify(link)
+        + "}));}catch(e){}})()";
+      this.controller.runJavaScript(js);
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.error(DOMAIN, TAG, 'Dispatch notification link failed: %{public}s', JSON.stringify(error));
+    }
+  }
+
+  // 网页请求麦克风（聊天语音输入）时向系统申请权限并授权给 ArkWeb
+  private handlePermissionRequest(event: OnPermissionRequestEvent): void {
+    if (!event) {
+      return;
+    }
+    const resources: Array<string> = event.request.getAccessibleResource();
+    if (resources.indexOf('audioCapture') < 0) {
+      event.request.deny();
+      return;
+    }
+    const atManager = abilityAccessCtrl.createAtManager();
+    const permissions: Array<Permissions> = ['ohos.permission.MICROPHONE'];
+    atManager.requestPermissionsFromUser(this.getAbilityContext(), permissions)
+      .then((result: PermissionRequestResult) => {
+        if (result.authResults.length > 0 && result.authResults[0] === 0) {
+          event.request.grant(resources);
+        } else {
+          event.request.deny();
+        }
+      })
+      .catch((err: BusinessError) => {
+        hilog.error(DOMAIN, TAG, 'Microphone permission failed: %{public}s', JSON.stringify(err));
+        event.request.deny();
+      });
+  }
 
   // 硬件返回键：优先回退 WebView 历史，没有历史时交给系统（退到后台）
   onBackPress(): boolean {
@@ -111,6 +166,25 @@ struct Index {
         .databaseAccess(true)
         .fileAccess(true)
         .mixedMode(MixedMode.All)
+        .javaScriptProxy({
+          object: this.nativeBridge,
+          name: 'TulipNative',
+          methodList: [
+            'saveAuth',
+            'clearAuth',
+            'showNotification',
+            'requestNotificationPermission',
+            'saveOfflineSnapshot',
+            'getOfflineSnapshot',
+            'startBackgroundSync',
+            'stopBackgroundSync',
+            'consumePendingLink'
+          ],
+          controller: this.controller
+        })
+        .onPermissionRequest((event: OnPermissionRequestEvent) => {
+          this.handlePermissionRequest(event);
+        })
         .onPageBegin(() => {
           this.isLoading = true;
         })

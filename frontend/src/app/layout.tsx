@@ -4,6 +4,7 @@ import { AuthProvider } from "@/contexts/auth-context";
 import { Toaster } from "@/components/ui/toaster";
 import { BackBridge } from "@/components/system/back-bridge";
 import { AppUpdateGate } from "@/components/system/app-update-gate";
+import { OfflineGate } from "@/components/system/offline-gate";
 import "highlight.js/styles/github.css";
 import "./globals.css";
 
@@ -41,7 +42,10 @@ export default function RootLayout({
       <body
         className={`${notoSansSC.className}`}
       >
-        <AuthProvider>{children}</AuthProvider>
+        <AuthProvider>
+          {children}
+          <OfflineGate />
+        </AuthProvider>
         <BackBridge />
         <AppUpdateGate />
         <Toaster />

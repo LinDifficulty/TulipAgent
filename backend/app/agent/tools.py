@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import async_session_factory
-from ..models import Event, Todo, Package, Anniversary, WorkLog, Memory, Dish, DishOrder, DishOrderItem
+from ..models import Event, Todo, Package, Anniversary, WorkLog, Memory, Dish, DishOrder, DishOrderItem, WishItem
 from ..models.rental import MeterReading
 from ..models.task import Task
 from ..models.shopping import ShoppingItem
@@ -39,7 +39,7 @@ from ..services.meter_scan_service import (
     MeterCandidate,
     scan_meter_images,
 )
-from ..services import menu_service, photo_scan_service
+from ..services import menu_service, notification_service, photo_scan_service, wish_service
 from ..services.menu_service import (
     CATEGORY_LABELS,
     creator_group_id,
@@ -594,6 +594,7 @@ async def schedule_tool(
 
         added: list[str] = []
         skipped = 0
+        created_events: list[Event] = []
         async with async_session_factory() as session:
             shared_with_json = await _resolve_shared_with(
                 session, shared_with, scope, group_id
@@ -658,11 +659,15 @@ async def schedule_tool(
                 )
                 session.add(event)
                 await session.flush()
+                created_events.append(event)
                 added.append(
                     f"  📅 [{event.id}] {title} — "
                     f"{parsed_start.strftime('%Y-%m-%d %H:%M')}"
                     f"{'（全天）' if all_day_flag else ''}"
                 )
+            await notification_service.notify_new_shares(
+                session, created_events, actor_id=account_id, domain="event"
+            )
             await session.commit()
 
         if not added:
@@ -706,6 +711,10 @@ async def schedule_tool(
                 group_id=group_id if (scope in (None, "shared") and not shared_with_json) else None,
             )
             session.add(event)
+            await session.flush()
+            await notification_service.notify_new_share(
+                session, event, actor_id=account_id, domain="event"
+            )
             await session.commit()
             caveats = []
             if repeat_rule not in (None, "none"):
@@ -800,6 +809,8 @@ async def schedule_tool(
             if not _can_modify(event, account_id):
                 return "❌ 无权编辑此事件"
 
+            before_share = notification_service.share_snapshot(event)
+
             if title is not None:
                 cleaned_title = title.strip()
                 if not cleaned_title:
@@ -826,6 +837,9 @@ async def schedule_tool(
             )
 
             event.updated_at = datetime.now(timezone.utc)
+            await notification_service.notify_new_share(
+                session, event, actor_id=account_id, domain="event", before=before_share
+            )
             await session.commit()
             caveats = []
             if repeat_rule not in (None, "none"):
@@ -904,6 +918,7 @@ async def todo_tool(
 
         added: list[str] = []
         skipped = 0
+        created_todos: list[Todo] = []
         async with async_session_factory() as session:
             existing_result = await session.execute(
                 select(Todo.title).where(
@@ -946,9 +961,13 @@ async def todo_tool(
                 )
                 session.add(todo)
                 await session.flush()
+                created_todos.append(todo)
                 existing_titles.add(key)
                 due = f"（截止 {todo.due_date}）" if todo.due_date else ""
                 added.append(f"  ✅ [{todo.id}] {todo.title}{due}")
+            await notification_service.notify_new_shares(
+                session, created_todos, actor_id=account_id, domain="todo"
+            )
             await session.commit()
 
         if not added:
@@ -976,6 +995,10 @@ async def todo_tool(
                 group_id=group_id if (scope in (None, "shared") and not shared_with_json) else None,
             )
             session.add(todo)
+            await session.flush()
+            await notification_service.notify_new_share(
+                session, todo, actor_id=account_id, domain="todo"
+            )
             await session.commit()
             return f"✅ 已添加待办「{title}」[{todo.id}]"
 
@@ -1038,6 +1061,8 @@ async def todo_tool(
             if not _can_modify(todo, account_id):
                 return "❌ 无权编辑此待办"
 
+            before_share = notification_service.share_snapshot(todo)
+
             if title is not None:
                 todo.title = title
             if description is not None:
@@ -1052,6 +1077,9 @@ async def todo_tool(
                 todo.priority = priority
             await _apply_sharing_update(
                 session, todo, scope, shared_with, group_id, account_id
+            )
+            await notification_service.notify_new_share(
+                session, todo, actor_id=account_id, domain="todo", before=before_share
             )
 
             await session.commit()
@@ -1635,6 +1663,7 @@ async def anniversary_tool(
 
         added: list[str] = []
         skipped = 0
+        created_anniversaries: list[Anniversary] = []
         async with async_session_factory() as session:
             shared_with_json = await _resolve_shared_with(
                 session, shared_with, scope, group_id
@@ -1687,11 +1716,15 @@ async def anniversary_tool(
                 )
                 session.add(anniversary)
                 await session.flush()
+                created_anniversaries.append(anniversary)
                 repeat_label = {"yearly": "每年", "monthly": "每月"}.get(repeat, "")
                 added.append(
                     f"  🎂 [{anniversary.id}] {title} — {parsed_date}"
                     f"{'（' + repeat_label + '）' if repeat_label else ''}"
                 )
+            await notification_service.notify_new_shares(
+                session, created_anniversaries, actor_id=account_id, domain="anniversary"
+            )
             await session.commit()
 
         if not added:
@@ -1734,6 +1767,10 @@ async def anniversary_tool(
                 group_id=group_id if (scope in (None, "shared") and not shared_with_json) else None,
             )
             session.add(anniversary)
+            await session.flush()
+            await notification_service.notify_new_share(
+                session, anniversary, actor_id=account_id, domain="anniversary"
+            )
             await session.commit()
             countdown = anniversary_countdown(
                 stored_date, effective_calendar, effective_repeat, _today_shanghai()
@@ -1809,6 +1846,8 @@ async def anniversary_tool(
             if not _can_modify(anniversary, account_id):
                 return "❌ 无权编辑此纪念日"
 
+            before_share = notification_service.share_snapshot(anniversary)
+
             effective_calendar = (
                 calendar_type
                 if calendar_type is not None
@@ -1841,6 +1880,13 @@ async def anniversary_tool(
             )
 
             anniversary.updated_at = datetime.now(timezone.utc)
+            await notification_service.notify_new_share(
+                session,
+                anniversary,
+                actor_id=account_id,
+                domain="anniversary",
+                before=before_share,
+            )
             await session.commit()
             countdown = anniversary_countdown(
                 anniversary.date,
@@ -2312,6 +2358,7 @@ async def task_tool(
 
         added: list[str] = []
         skipped = 0
+        created_tasks: list[Task] = []
         async with async_session_factory() as session:
             existing_result = await session.execute(
                 select(Task.content).where(
@@ -2364,11 +2411,15 @@ async def task_tool(
                 )
                 session.add(task)
                 await session.flush()
+                created_tasks.append(task)
                 existing_contents.add(key)
                 date_label = f"{start} ~ {end}" if end else f"{start} 起"
                 added.append(
                     f"  📋 [{task.id}] {task_content[:50]}（{date_label}，{task.priority}）"
                 )
+            await notification_service.notify_new_shares(
+                session, created_tasks, actor_id=account_id, domain="task"
+            )
             await session.commit()
 
         if not added:
@@ -2400,6 +2451,10 @@ async def task_tool(
                 group_id=group_id if (scope in (None, "shared") and not shared_with_json) else None,
             )
             session.add(task)
+            await session.flush()
+            await notification_service.notify_new_share(
+                session, task, actor_id=account_id, domain="task"
+            )
             await session.commit()
             return f"✅ 已创建工作任务「{content}」，优先级：{task.priority}，进度：{task.progress}%"
 
@@ -2485,6 +2540,8 @@ async def task_tool(
             if not _can_modify(task, account_id):
                 return "❌ 无权编辑此工作任务"
 
+            before_share = notification_service.share_snapshot(task)
+
             if content is not None:
                 cleaned_content = content.strip()
                 if not cleaned_content:
@@ -2507,6 +2564,9 @@ async def task_tool(
             )
 
             task.updated_at = datetime.now(timezone.utc)
+            await notification_service.notify_new_share(
+                session, task, actor_id=account_id, domain="task", before=before_share
+            )
             await session.commit()
             return f"✅ 已更新工作任务「{task.content[:30]}」"
 
@@ -2782,6 +2842,7 @@ async def _handle_rental_scan(
         saved: Optional[MeterReading] = None
         if save_scanned and accepted:
             if is_same_day and baseline is not None:
+                before_share = notification_service.share_snapshot(baseline)
                 # 同日已有记录：只更新这次拍到的表，其余保持原值
                 for meter_type, cand in accepted.items():
                     setattr(
@@ -2794,6 +2855,13 @@ async def _handle_rental_scan(
                 baseline.updated_at = datetime.now(timezone.utc)
                 await _apply_sharing_update(
                     session, baseline, scope, shared_with, group_id, account_id
+                )
+                await notification_service.notify_new_share(
+                    session,
+                    baseline,
+                    actor_id=account_id,
+                    domain="rental",
+                    before=before_share,
                 )
                 await session.commit()
                 saved = baseline
@@ -2821,6 +2889,10 @@ async def _handle_rental_scan(
                     ),
                 )
                 session.add(reading)
+                await session.flush()
+                await notification_service.notify_new_share(
+                    session, reading, actor_id=account_id, domain="rental"
+                )
                 await session.commit()
                 await session.refresh(reading)
                 saved = reading
@@ -2989,6 +3061,10 @@ async def rental_tool(
                 group_id=group_id if (scope in (None, "shared") and not shared_with_json) else None,
             )
             session.add(reading)
+            await session.flush()
+            await notification_service.notify_new_share(
+                session, reading, actor_id=account_id, domain="rental"
+            )
             await session.commit()
             await session.refresh(reading)
             return (
@@ -3141,6 +3217,8 @@ async def rental_tool(
             if not _can_modify(reading, account_id):
                 return "❌ 无权修改此抄表记录"
 
+            before_share = notification_service.share_snapshot(reading)
+
             if reading_date is not None:
                 new_date = _parse_date(reading_date, "抄表日期")
                 existing = await session.execute(
@@ -3166,6 +3244,9 @@ async def rental_tool(
             )
 
             reading.updated_at = datetime.now(timezone.utc)
+            await notification_service.notify_new_share(
+                session, reading, actor_id=account_id, domain="rental", before=before_share
+            )
             await session.commit()
             return f"✅ 已更新 {reading.reading_date} 的抄表记录"
 
@@ -3283,6 +3364,7 @@ async def shopping_tool(
 
         added: list[str] = []
         skipped = 0
+        created_items: list[ShoppingItem] = []
         async with async_session_factory() as session:
             existing_result = await session.execute(
                 select(ShoppingItem.name).where(
@@ -3328,10 +3410,14 @@ async def shopping_tool(
                 )
                 session.add(item)
                 await session.flush()
+                created_items.append(item)
                 existing_names.add(key)
                 cat_emoji = "🛒" if item.category == "online" else "🏪"
                 note = f"（{item.notes}）" if item.notes else ""
                 added.append(f"  {cat_emoji} [{item.id}] {item.name}{note}")
+            await notification_service.notify_new_shares(
+                session, created_items, actor_id=account_id, domain="shopping"
+            )
             await session.commit()
 
         if not added:
@@ -3357,6 +3443,10 @@ async def shopping_tool(
                 group_id=group_id if (scope in (None, "shared") and not shared_with_json) else None,
             )
             session.add(item)
+            await session.flush()
+            await notification_service.notify_new_share(
+                session, item, actor_id=account_id, domain="shopping"
+            )
             await session.commit()
 
             cat_emoji = "🛒" if item.category == "online" else "🏪"
@@ -3409,6 +3499,8 @@ async def shopping_tool(
             if not _can_modify(item, account_id):
                 return "❌ 无权修改此购物清单项"
 
+            before_share = notification_service.share_snapshot(item)
+
             if name is not None:
                 item.name = name
             if notes is not None:
@@ -3422,6 +3514,9 @@ async def shopping_tool(
             )
 
             item.updated_at = datetime.now(timezone.utc)
+            await notification_service.notify_new_share(
+                session, item, actor_id=account_id, domain="shopping", before=before_share
+            )
             await session.commit()
             return f"✅ 已更新购物清单「{item.name}」"
 
@@ -3474,11 +3569,12 @@ class OrderItemArg(BaseModel):
 
 
 class MenuToolInput(BaseModel):
-    """家庭小馆（点菜）参数。action: scan 拍照录入菜品 / add_dish 添加菜品 / list_dishes 菜单库 / update_dish 修改菜品 / delete_dish 删除菜品 / create_order 点菜生成菜单 / list_orders 菜单记录 / get_order 菜单详情 / delete_order 删除菜单 / add_order_items 加菜 / update_order_item 改菜 / remove_order_item 去菜 / update_order 改菜单 / generate_shopping_list 生成购物清单"""
+    """家庭小馆（点菜）参数。action: scan 拍照录入菜品 / add_dish 添加菜品 / list_dishes 菜单库 / recommend 今天吃什么推荐 / update_dish 修改菜品 / delete_dish 删除菜品 / create_order 点菜生成菜单 / list_orders 菜单记录 / get_order 菜单详情 / delete_order 删除菜单 / add_order_items 加菜 / update_order_item 改菜 / remove_order_item 去菜 / update_order 改菜单 / generate_shopping_list 生成购物清单"""
     action: Literal[
         "scan",
         "add_dish",
         "list_dishes",
+        "recommend",
         "update_dish",
         "delete_dish",
         "create_order",
@@ -3509,6 +3605,9 @@ class MenuToolInput(BaseModel):
     items: Optional[list[OrderItemArg]] = Field(None, description="要点的菜列表（create_order/add_order_items 时必填）。每项可用 dish_id 或 dish_name，quantity 默认1，notes 可选")
     scope: Optional[str] = Field(None, description="菜单可见范围（personal: 仅自己可见, shared: 共享，默认shared）；菜品始终在家庭组内共享，不受此参数影响")
     shared_with: Optional[str] = Field(None, description="菜单的指定共享成员，账号ID或昵称，逗号分隔（可选，仅菜单 scope=shared 时生效）")
+    count: Optional[int] = Field(None, description="推荐菜品数量（recommend 用，默认3，范围1-6）")
+    attempt: Optional[int] = Field(None, description="换一批时递增的尝试序号（recommend 用，默认0）")
+    exclude_ids: Optional[str] = Field(None, description="尽量避开的菜品ID，逗号分隔（recommend 换一批时传上一批的菜品ID）")
 
 
 def _to_shanghai(value: Optional[datetime]) -> Optional[datetime]:
@@ -3580,11 +3679,15 @@ async def menu_tool(
     items: Optional[list] = None,
     scope: Optional[str] = None,
     shared_with: Optional[str] = None,
+    count: Optional[int] = None,
+    attempt: Optional[int] = None,
+    exclude_ids: Optional[str] = None,
 ) -> str:
     """家庭小馆：管理菜单库和点单生成菜单。action 可选值：
     scan（上传菜品照片/菜谱照片，识别并加入家庭菜单库，照片会作为菜品图片。主人已经说了菜名时，把菜名传给 name——照片只作配图，不要因为认不出菜名就跳过）
     add_dish（上传菜品到家庭菜单库，需 name，可带 category/description/ingredients/tags；同组任何人都能管理菜品）
     list_dishes（查看家庭菜单库里有什么菜）
+    recommend（今天吃什么：按荤素汤搭配推荐几道菜，自动避开最近点过的菜；不直接下单，主人确认后再用 create_order 点菜）
     update_dish / delete_dish（修改/删除菜单库里的菜，需 dish_id；同组任何人都可以操作）
     create_order（点菜并生成菜单，需 items；如用户说“点个番茄炒蛋和米饭”）
     list_orders（查看最近生成的菜单）
@@ -3815,6 +3918,47 @@ async def menu_tool(
                     line += f" · {'/'.join(dish_tags)}"
                 lines.append(line)
             return "\n".join(lines)
+
+    if action == "recommend":
+        if group_id is None:
+            return "❌ 请先加入家庭组，菜品会共享给全家人"
+        excluded: set[int] = set()
+        if exclude_ids:
+            for piece in str(exclude_ids).split(","):
+                piece = piece.strip()
+                if not piece:
+                    continue
+                try:
+                    excluded.add(int(piece))
+                except ValueError:
+                    return "❌ exclude_ids 必须是逗号分隔的菜品ID"
+
+        async with async_session_factory() as session:
+            result = await menu_service.recommend_dishes(
+                session,
+                account_id,
+                group_id,
+                count=count if count is not None else menu_service.RECOMMEND_DEFAULT_COUNT,
+                attempt=attempt if attempt is not None else 0,
+                exclude_ids=excluded,
+            )
+
+        if not result["items"]:
+            return f"🍽️ {result.get('message') or '暂时没有可推荐的菜'}"
+
+        lines = [f"🍽️ 今天吃什么（推荐 {result['count']} 道）："]
+        for entry in result["items"]:
+            dish = entry["dish"]
+            lines.append(
+                f"  [{dish.id}] {dish.name}（{entry['slot_label']}）— {entry['reason']}"
+            )
+        if result.get("message"):
+            lines.append(f"提示：{result['message']}")
+        lines.append(
+            "喜欢的话可以直接用 create_order 按这些菜品ID 点菜；"
+            "想换一批就把 attempt 加 1，并把这一批的菜品ID 放进 exclude_ids。"
+        )
+        return "\n".join(lines)
 
     if action == "update_dish":
         if dish_id is None:
@@ -4101,6 +4245,8 @@ async def menu_tool(
             if not _can_modify(order, account_id):
                 return "❌ 无权修改此菜单"
 
+            before_share = notification_service.share_snapshot(order)
+
             if title is not None:
                 order.title = title.strip()
             if notes is not None:
@@ -4138,6 +4284,13 @@ async def menu_tool(
                     )
 
             order.updated_at = datetime.now(timezone.utc)
+            await notification_service.notify_new_share(
+                session,
+                order,
+                actor_id=account_id,
+                domain="menu_order",
+                before=before_share,
+            )
             await session.commit()
             return f"✅ 已更新菜单「{order.title}」"
 
@@ -4176,10 +4329,269 @@ async def menu_tool(
 
     return (
         "❌ 未知操作: "
-        f"{action}，可选: add_dish/list_dishes/update_dish/delete_dish/"
+        f"{action}，可选: add_dish/list_dishes/recommend/update_dish/delete_dish/"
         "create_order/list_orders/get_order/delete_order/add_order_items/update_order_item/"
         "remove_order_item/update_order/generate_shopping_list"
     )
+
+
+# ==================== 愿望 / 礼物清单 ====================
+
+class WishToolInput(BaseModel):
+    """愿望 / 礼物清单参数。action: add 添加 / list 查看 / update 修改 / set_status 更新状态 / delete 删除。默认不共享（仅自己可见），传 shared_with 可指定共享给部分成员。"""
+    action: Literal["add", "list", "update", "set_status", "delete"] = Field(description="操作类型")
+    wish_id: Optional[int] = Field(None, description="愿望ID（update/set_status/delete 时必填，可从 list 获取）")
+    title: Optional[str] = Field(None, description="愿望/礼物名称（add 时必填；update 时可选）")
+    description: Optional[str] = Field(None, description="详细描述（可选）")
+    url: Optional[str] = Field(None, description="商品链接（可选，http:// 或 https:// 开头）")
+    price: Optional[float] = Field(None, description="预算或期望价格（可选）")
+    category: Optional[str] = Field(None, description="分类：wish 心愿 / gift 礼物（默认 wish）")
+    status: Optional[str] = Field(None, description="状态：wanted 想要 / planned 已准备 / received 已实现（默认 wanted；set_status 时必填）")
+    shared_with: Optional[str] = Field(None, description="指定共享成员，账号ID或昵称，逗号分隔（可选；传了即共享给这些人；update 时传空字符串可取消共享）")
+    scope: Optional[str] = Field(None, description="可见范围：personal 不共享（默认，仅自己可见）/ shared 指定共享（需同时传 shared_with）")
+
+
+def _format_wish_shared(item: WishItem) -> str:
+    if (item.scope or "personal") != "shared":
+        return "不共享"
+    ids = shared_with_from_json(item.shared_with)
+    return f"仅共享给 {'、'.join(ids)}" if ids else "共享给未指定成员"
+
+
+@tool("wish_tool", args_schema=WishToolInput)
+@_guard_tool
+async def wish_tool(
+    action: str,
+    wish_id: Optional[int] = None,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    url: Optional[str] = None,
+    price: Optional[float] = None,
+    category: Optional[str] = None,
+    status: Optional[str] = None,
+    shared_with: Optional[str] = None,
+    scope: Optional[str] = None,
+) -> str:
+    """愿望 / 礼物清单管理。默认不共享（仅自己可见）；传入 shared_with 可指定共享给部分成员（不支持组内共享），scope 传 personal 也可显式不共享。action 可选值：add（添加愿望/礼物，title 必填；默认不共享，传 shared_with 才共享）/ list（查看，可按 category/status 筛选）/ update（修改，可改标题等内容或共享范围）/ set_status（标记状态：wanted 想要 / planned 已准备 / received 已实现）/ delete（删除）。"""
+    account_id = _account_id()
+    group_id = _group_id()
+
+    try:
+        scope_norm = wish_service.validate_scope(scope)
+    except wish_service.WishServiceError as exc:
+        return f"❌ {exc.message}"
+
+    if action == "add":
+        try:
+            wish_title = wish_service.validate_title(title)
+            wish_description = wish_service.validate_description(description)
+            wish_url = wish_service.validate_url(url)
+            wish_price = wish_service.validate_price(price)
+            wish_category = wish_service.validate_category(category)
+            wish_status = wish_service.validate_status(status)
+            effective_scope = wish_service.resolve_create_scope(
+                scope_norm,
+                has_targets=bool((shared_with or "").strip()),
+            )
+            async with async_session_factory() as session:
+                shared_with_json = (
+                    await wish_service.resolve_shared_with_string(
+                        session,
+                        shared_with,
+                        creator_id=account_id,
+                        creator_group_id=group_id,
+                    )
+                    if effective_scope == "shared"
+                    else None
+                )
+                wish = WishItem(
+                    title=wish_title,
+                    description=wish_description,
+                    url=wish_url,
+                    price=wish_price,
+                    category=wish_category,
+                    status=wish_status,
+                    scope=effective_scope,
+                    shared_with=shared_with_json,
+                    created_by=account_id,
+                    group_id=None,
+                )
+                session.add(wish)
+                await session.flush()
+                await notification_service.notify_new_share(
+                    session, wish, actor_id=account_id, domain="wish"
+                )
+                await session.commit()
+                await session.refresh(wish)
+                return (
+                    f"🎁 已添加愿望「{wish.title}」[{wish.id}]"
+                    f"（{wish_service.WISH_CATEGORY_LABELS.get(wish.category, wish.category)} · "
+                    f"{wish_service.WISH_STATUS_LABELS.get(wish.status, wish.status)}，"
+                    f"{_format_wish_shared(wish)}）"
+                )
+        except wish_service.WishServiceError as exc:
+            return f"❌ {exc.message}"
+
+    if action == "list":
+        try:
+            if status is not None:
+                wish_service.validate_status(status)
+            if category is not None:
+                wish_service.validate_category(category)
+        except wish_service.WishServiceError as exc:
+            return f"❌ {exc.message}"
+        async with async_session_factory() as session:
+            query = select(WishItem).where(
+                build_access_filter(WishItem, account_id, group_id)
+            )
+            if status is not None:
+                query = query.where(WishItem.status == status)
+            if category is not None:
+                query = query.where(WishItem.category == category)
+            query = query.order_by(WishItem.created_at.desc(), WishItem.id.desc()).limit(100)
+            result = await session.execute(query)
+            wishes = list(result.scalars().all())
+            if not wishes:
+                return "🎁 愿望清单还是空的，可以添加一个愿望或礼物"
+            lines = [f"🎁 愿望清单（共 {len(wishes)} 条）："]
+            for item in wishes:
+                category_label = wish_service.WISH_CATEGORY_LABELS.get(
+                    item.category, item.category
+                )
+                status_label = wish_service.WISH_STATUS_LABELS.get(
+                    item.status, item.status
+                )
+                line = (
+                    f"  [{item.id}] {item.title}（{category_label} · {status_label}"
+                )
+                if item.price is not None:
+                    line += f" · ¥{item.price:g}"
+                line += f" · {_format_wish_shared(item)}）"
+                if item.url:
+                    line += f" · 链接：{item.url}"
+                if item.description:
+                    text = item.description.strip().replace("\n", " ")
+                    if len(text) > 60:
+                        text = text[:60] + "…"
+                    line += f" — {text}"
+                lines.append(line)
+            return "\n".join(lines)
+
+    if action == "update":
+        if wish_id is None:
+            return "❌ update 操作需要 wish_id 参数"
+        if all(
+            value is None
+            for value in (
+                title, description, url, price, category, status, shared_with, scope
+            )
+        ):
+            return "❌ 请提供要修改的内容（title/description/url/price/category/status/shared_with/scope）"
+        async with async_session_factory() as session:
+            wish = await session.get(WishItem, wish_id)
+            if not wish:
+                return f"❌ 未找到愿望 ID: {wish_id}"
+            if not _can_modify(wish, account_id):
+                return "❌ 无权修改此愿望"
+            # 共享成员校验以愿望创建者（而非当前操作者）为准，管理员代改时不会拿错家庭组
+            owner_id = str(wish.created_by)
+            owner_group_id = await creator_group_id(
+                session, owner_id, account_id, group_id
+            )
+            before_share = notification_service.share_snapshot(wish)
+            try:
+                if title is not None:
+                    wish.title = wish_service.validate_title(title)
+                if description is not None:
+                    wish.description = wish_service.validate_description(description)
+                if url is not None:
+                    wish.url = wish_service.validate_url(url)
+                if price is not None:
+                    wish.price = wish_service.validate_price(price)
+                if category is not None:
+                    wish.category = wish_service.validate_category(category)
+                if status is not None:
+                    wish.status = wish_service.validate_status(status)
+                if scope_norm == "personal":
+                    wish.scope = "personal"
+                    wish.shared_with = None
+                elif scope_norm == "shared":
+                    if shared_with is not None:
+                        if not shared_with.strip():
+                            raise wish_service.WishServiceError(
+                                "共享时请至少选择一位共享成员"
+                            )
+                        wish.shared_with = await wish_service.resolve_shared_with_string(
+                            session,
+                            shared_with,
+                            creator_id=owner_id,
+                            creator_group_id=owner_group_id,
+                        )
+                    elif not shared_with_from_json(wish.shared_with):
+                        raise wish_service.WishServiceError(
+                            "共享时需要通过 shared_with 指定共享成员"
+                        )
+                    wish.scope = "shared"
+                elif shared_with is not None:
+                    if shared_with.strip():
+                        wish.shared_with = await wish_service.resolve_shared_with_string(
+                            session,
+                            shared_with,
+                            creator_id=owner_id,
+                            creator_group_id=owner_group_id,
+                        )
+                        wish.scope = "shared"
+                    else:
+                        # 传空字符串表示取消共享
+                        wish.scope = "personal"
+                        wish.shared_with = None
+            except wish_service.WishServiceError as exc:
+                return f"❌ {exc.message}"
+            wish.group_id = None
+            wish.updated_at = datetime.now(timezone.utc)
+            await notification_service.notify_new_share(
+                session, wish, actor_id=account_id, domain="wish", before=before_share
+            )
+            await session.commit()
+            return f"✅ 已更新愿望「{wish.title}」（{_format_wish_shared(wish)}）"
+
+    if action == "set_status":
+        if wish_id is None or not status:
+            return "❌ set_status 操作需要 wish_id 和 status 参数"
+        try:
+            new_status = wish_service.validate_status(status)
+        except wish_service.WishServiceError as exc:
+            return f"❌ {exc.message}"
+        async with async_session_factory() as session:
+            wish = await session.get(WishItem, wish_id)
+            if not wish:
+                return f"❌ 未找到愿望 ID: {wish_id}"
+            if not _can_act(wish, account_id, group_id):
+                return "❌ 无权操作此愿望"
+            wish.status = new_status
+            wish.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            return (
+                f"🎁「{wish.title}」→ "
+                f"{wish_service.WISH_STATUS_LABELS.get(new_status, new_status)}"
+            )
+
+    if action == "delete":
+        if wish_id is None:
+            return "❌ delete 操作需要 wish_id 参数"
+        async with async_session_factory() as session:
+            wish = await session.get(WishItem, wish_id)
+            if not wish:
+                return f"❌ 未找到愿望 ID: {wish_id}"
+            if not _can_modify(wish, account_id):
+                return "❌ 无权删除此愿望"
+            wish_title = wish.title
+            await session.delete(wish)
+            await session.commit()
+            return f"🗑️ 已删除愿望「{wish_title}」"
+
+    return f"❌ 未知操作: {action}，可选: add/list/update/set_status/delete"
+
 
 # ==================== 长期记忆 ====================
 
@@ -4377,13 +4789,15 @@ def get_all_tools():
     return [
         schedule_tool,
         todo_tool,
-        package_tool,
+        # 快递功能已停用：不注册 package_tool（文件保留以便恢复）
+        # package_tool,
         anniversary_tool,
         work_log_tool,
         task_tool,
         rental_tool,
         shopping_tool,
         menu_tool,
+        wish_tool,
         memory_tool,
         file_tool,
         image_tool,

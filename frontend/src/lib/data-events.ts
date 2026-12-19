@@ -14,7 +14,20 @@
 
 import { useEffect } from "react";
 
-type Domain = "events" | "todos" | "packages" | "anniversaries" | "worklogs" | "rentals" | "tasks" | "shopping" | "menu" | "workbench";
+type Domain =
+  | "events"
+  | "todos"
+  | "packages" // 快递功能已停用，保留域名为兼容旧代码
+  | "anniversaries"
+  | "worklogs"
+  | "rentals"
+  | "tasks"
+  | "shopping"
+  | "menu"
+  | "wishes"
+  | "memories"
+  | "notifications"
+  | "workbench";
 
 const listeners = new Map<Domain, Set<() => void>>();
 

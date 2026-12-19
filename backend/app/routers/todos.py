@@ -16,6 +16,7 @@ from ..sharing_utils import (
     build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
+from ..services.notification_service import notify_new_share, share_snapshot
 
 router = APIRouter(prefix="/api/todos", tags=["todos"])
 
@@ -96,6 +97,8 @@ async def create_todo(
         group_id=account.group_id if (todo_data.scope == "shared" and not todo_data.shared_with) else None,
     )
     db.add(todo)
+    await db.flush()
+    await notify_new_share(db, todo, actor_id=account.id, domain="todo")
     await db.commit()
     await db.refresh(todo)
     return TodoResponse.from_orm_model(todo)
@@ -147,6 +150,8 @@ async def update_todo(
     if not can_modify_item(todo, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此待办")
 
+    before_share = share_snapshot(todo)
+
     if todo_data.title is not None:
         todo.title = todo_data.title
     if todo_data.description is not None:
@@ -174,6 +179,9 @@ async def update_todo(
         fields_set=todo_data.model_fields_set,
     )
 
+    await notify_new_share(
+        db, todo, actor_id=account.id, domain="todo", before=before_share
+    )
     await db.commit()
     await db.refresh(todo)
     return TodoResponse.from_orm_model(todo)

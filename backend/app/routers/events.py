@@ -18,6 +18,7 @@ from ..sharing_utils import (
     shared_with_to_json,
     shared_with_from_json,
 )
+from ..services.notification_service import notify_new_share, share_snapshot
 
 router = APIRouter(prefix="/api/events", tags=["events"])
 
@@ -187,6 +188,8 @@ async def create_event(
         ),
     )
     db.add(event)
+    await db.flush()
+    await notify_new_share(db, event, actor_id=account.id, domain="event")
     await db.commit()
     await db.refresh(event)
     return EventResponse.from_orm_model(event)
@@ -267,6 +270,7 @@ async def update_event(
     if not can_modify_item(event, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此事件")
 
+    before_share = share_snapshot(event)
     fields = event_data.model_fields_set
 
     if "title" in fields:
@@ -326,6 +330,9 @@ async def update_event(
             )
 
     event.updated_at = datetime.now(timezone.utc)
+    await notify_new_share(
+        db, event, actor_id=account.id, domain="event", before=before_share
+    )
     await db.commit()
     await db.refresh(event)
     return EventResponse.from_orm_model(event)

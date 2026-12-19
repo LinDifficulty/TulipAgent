@@ -84,6 +84,70 @@
         color: var(--muted);
         margin-top: 20px;
       }
+      #offline {
+        width: 100%;
+        max-width: 420px;
+        margin-top: 8px;
+        text-align: left;
+      }
+      #offline[hidden] {
+        display: none;
+      }
+      .offline-card {
+        border: 1px solid rgba(139, 92, 246, 0.25);
+        border-radius: 16px;
+        padding: 14px 16px;
+        background: rgba(139, 92, 246, 0.06);
+      }
+      .offline-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+      }
+      .offline-head strong {
+        font-size: 14px;
+      }
+      .offline-head span {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .offline-note {
+        font-size: 11px;
+        color: var(--muted);
+        margin-bottom: 10px;
+        max-width: none;
+      }
+      .offline-section {
+        margin-top: 10px;
+      }
+      .offline-section h3 {
+        font-size: 12px;
+        font-weight: 600;
+        margin: 0 0 4px;
+      }
+      .offline-section ul {
+        margin: 0;
+        padding-left: 16px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .offline-section li {
+        margin: 2px 0;
+        word-break: break-word;
+      }
+      .offline-empty {
+        font-size: 12px;
+        color: var(--muted);
+        margin: 6px 0 0;
+        max-width: none;
+      }
+      .offline-scroll {
+        max-height: 38vh;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
     </style>
   </head>
   <body>
@@ -92,11 +156,13 @@
     <p>请检查手机网络后重试。如果一直无法连接，可能是服务器正在重启。</p>
     <button type="button" id="retry">重新连接</button>
     <p class="hint" id="hint"></p>
+    <div id="offline" hidden></div>
     <script>
       // 与 capacitor.config.ts 中的 server.url 保持一致
       var SERVER_URL = "http://47.93.205.87/";
       var retryButton = document.getElementById("retry");
       var hint = document.getElementById("hint");
+      var offlineBox = document.getElementById("offline");
 
       retryButton.addEventListener("click", function () {
         hint.textContent = "正在连接…";
@@ -106,6 +172,180 @@
 
       // 页面从服务器加载失败时，WebView 会跳到本页；显示当前时间方便判断
       hint.textContent = "上次尝试时间：" + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+
+      // ---- 离线快照（只读）：读取原生 LocalNotify 插件缓存的最近一次同步数据 ----
+      function getLocalNotifyPlugin() {
+        try {
+          if (window.Capacitor) {
+            if (window.Capacitor.Plugins && window.Capacitor.Plugins.LocalNotify) {
+              return window.Capacitor.Plugins.LocalNotify;
+            }
+            if (typeof window.Capacitor.registerPlugin === "function") {
+              return window.Capacitor.registerPlugin("LocalNotify");
+            }
+          }
+        } catch (e) {}
+        return null;
+      }
+
+      function formatSavedAt(ms) {
+        if (!ms) return "";
+        try {
+          return new Date(ms).toLocaleString("zh-CN", {
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+        } catch (e) {
+          return "";
+        }
+      }
+
+      function buildOfflineSections(s) {
+        return [
+          {
+            title: "近期日程",
+            lines: (s.events || []).map(function (e) {
+              return (e.all_day ? "全天" : e.start_time) + " · " + e.title;
+            }),
+          },
+          {
+            title: "未完成待办",
+            lines: (s.todos || []).map(function (t) {
+              return t.title + (t.due_date ? " · 截止 " + t.due_date : "");
+            }),
+          },
+          {
+            title: "纪念日",
+            lines: (s.anniversaries || []).map(function (a) {
+              return a.title + " · " + a.countdown_label;
+            }),
+          },
+          {
+            title: "进行中的工作任务",
+            lines: (s.tasks || []).map(function (t) {
+              return (
+                t.content +
+                " · 进度 " + t.progress + "%" +
+                (t.end_date ? " · 截止 " + t.end_date : "")
+              );
+            }),
+          },
+          {
+            title: "购物清单（未购买）",
+            lines: (s.shopping || []).map(function (item) {
+              return item.name;
+            }),
+          },
+          {
+            title: "愿望清单",
+            lines: (s.wishes || []).map(function (w) {
+              var price = w.price !== null && w.price !== undefined ? " · ¥" + w.price : "";
+              return w.title + price + " · " + w.status;
+            }),
+          },
+          {
+            title: "家庭小馆可点菜品",
+            lines: (s.dishes || []).map(function (d) {
+              return d.name;
+            }),
+          },
+          {
+            title: "未读通知",
+            lines: (s.notifications || []).map(function (n) {
+              var firstLine = (n.body || "").split("\n")[0];
+              return n.title + (firstLine ? " — " + firstLine : "");
+            }),
+          },
+          {
+            title: "长期记忆",
+            lines: (s.memories || []).map(function (m) {
+              return m.content;
+            }),
+          },
+        ];
+      }
+
+      function renderOfflineSnapshot(rawSnapshot, savedAt) {
+        var snapshot = null;
+        try {
+          snapshot = JSON.parse(rawSnapshot);
+        } catch (e) {
+          snapshot = null;
+        }
+        offlineBox.textContent = "";
+        if (!snapshot) {
+          var empty = document.createElement("p");
+          empty.className = "offline-empty";
+          empty.textContent = "还没有离线缓存：联网打开一次 App 后会自动同步最近的日程、待办等只读数据。";
+          offlineBox.appendChild(empty);
+          offlineBox.hidden = false;
+          return;
+        }
+
+        var card = document.createElement("div");
+        card.className = "offline-card";
+
+        var head = document.createElement("div");
+        head.className = "offline-head";
+        var title = document.createElement("strong");
+        title.textContent = "离线快照（只读）";
+        var time = document.createElement("span");
+        time.textContent = savedAt ? "更新于 " + formatSavedAt(savedAt) : "";
+        head.appendChild(title);
+        head.appendChild(time);
+        card.appendChild(head);
+
+        var note = document.createElement("p");
+        note.className = "offline-note";
+        note.textContent = "离线时只能查看这份缓存数据，添加、修改和共享需要联网后使用。";
+        card.appendChild(note);
+
+        var scroll = document.createElement("div");
+        scroll.className = "offline-scroll";
+        buildOfflineSections(snapshot).forEach(function (section) {
+          if (!section.lines || section.lines.length === 0) return;
+          var wrap = document.createElement("div");
+          wrap.className = "offline-section";
+          var h3 = document.createElement("h3");
+          h3.textContent = section.title + "（" + section.lines.length + "）";
+          wrap.appendChild(h3);
+          var ul = document.createElement("ul");
+          section.lines.slice(0, 6).forEach(function (line) {
+            var li = document.createElement("li");
+            li.textContent = line;
+            ul.appendChild(li);
+          });
+          if (section.lines.length > 6) {
+            var more = document.createElement("li");
+            more.textContent = "… 还有 " + (section.lines.length - 6) + " 条";
+            ul.appendChild(more);
+          }
+          wrap.appendChild(ul);
+          scroll.appendChild(wrap);
+        });
+        card.appendChild(scroll);
+        offlineBox.appendChild(card);
+        offlineBox.hidden = false;
+      }
+
+      // 稍等片刻等 Capacitor 注入原生桥接
+      window.setTimeout(function () {
+        var plugin = getLocalNotifyPlugin();
+        if (!plugin || typeof plugin.getOfflineSnapshot !== "function") {
+          return;
+        }
+        try {
+          Promise.resolve(plugin.getOfflineSnapshot())
+            .then(function (result) {
+              if (result && result.snapshot) {
+                renderOfflineSnapshot(result.snapshot, result.savedAt);
+              }
+            })
+            .catch(function () {});
+        } catch (e) {}
+      }, 300);
     </script>
   </body>
 </html>

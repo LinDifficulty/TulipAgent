@@ -12,10 +12,14 @@ import {
   Eye,
   EyeOff,
   RefreshCw,
+  Brain,
+  CloudOff,
 } from "lucide-react";
 import { useAuth } from "@/contexts/auth-context";
 import { updateMyProfile } from "@/lib/api";
 import { CHECK_APP_UPDATE_EVENT } from "@/components/system/app-update-gate";
+import { OPEN_MEMORY_MANAGER_EVENT } from "@/components/memory/memory-manager-dialog";
+import { OPEN_OFFLINE_SNAPSHOT_EVENT } from "@/lib/offline-cache";
 
 export function UserMenu() {
   const { account, isAdmin, logout, refreshAccount } = useAuth();
@@ -105,6 +109,16 @@ export function UserMenu() {
   const handleCheckUpdate = () => {
     handleClose();
     window.dispatchEvent(new Event(CHECK_APP_UPDATE_EVENT));
+  };
+
+  const handleOpenMemories = () => {
+    handleClose();
+    window.dispatchEvent(new Event(OPEN_MEMORY_MANAGER_EVENT));
+  };
+
+  const handleOpenOfflineSnapshot = () => {
+    handleClose();
+    window.dispatchEvent(new Event(OPEN_OFFLINE_SNAPSHOT_EVENT));
   };
 
   if (!account) return null;
@@ -248,6 +262,20 @@ export function UserMenu() {
 
         {/* 操作按钮区 */}
         <div className="border-t border-border p-3 flex items-center justify-center flex-wrap gap-2">
+          <button
+            onClick={handleOpenMemories}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium border border-border bg-card text-foreground hover:bg-muted transition-all"
+          >
+            <Brain className="h-4 w-4" />
+            长期记忆
+          </button>
+          <button
+            onClick={handleOpenOfflineSnapshot}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium border border-border bg-card text-foreground hover:bg-muted transition-all"
+          >
+            <CloudOff className="h-4 w-4" />
+            离线快照
+          </button>
           {isAdmin && (
             <button
               onClick={handleGoAdmin}

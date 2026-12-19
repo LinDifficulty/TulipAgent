@@ -21,6 +21,7 @@ import {
   Plus,
   Search,
   ShoppingCart,
+  Sparkles,
   Store,
   Utensils,
   X,
@@ -41,6 +42,8 @@ interface OrderingViewProps {
   onCheckout: () => void;
   onOpenOrder: (orderId: number) => void;
   onOpenMerchant: () => void;
+  /** 打开「今天吃什么」推荐弹窗 */
+  onRecommend: () => void;
 }
 
 export function OrderingView({
@@ -58,6 +61,7 @@ export function OrderingView({
   onCheckout,
   onOpenOrder,
   onOpenMerchant,
+  onRecommend,
 }: OrderingViewProps) {
   const [cartOpen, setCartOpen] = useState(false);
   const [ordersOpen, setOrdersOpen] = useState(false);
@@ -212,6 +216,16 @@ export function OrderingView({
               </button>
             )}
           </div>
+          {availableDishes.length > 0 && (
+            <button
+              type="button"
+              onClick={onRecommend}
+              className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-full bg-gradient-to-r from-orange-500 to-rose-500 px-4 py-2 text-[13px] font-semibold text-white shadow-sm transition-all hover:from-orange-600 hover:to-rose-600 active:scale-[0.99]"
+            >
+              <Sparkles className="h-4 w-4" />
+              今天吃什么？帮我选几道
+            </button>
+          )}
         </div>
       </header>
 

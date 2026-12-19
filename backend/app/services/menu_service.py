@@ -3,7 +3,9 @@
 菜单库菜品只归属家庭组（不绑定用户），同组任何人都可以上传和修改；
 点单生成的菜单仍支持 personal / shared / 指定共享。
 """
+import hashlib
 import json
+import random
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -17,6 +19,7 @@ from ..models.dish import Dish
 from ..models.dish_order import DishOrder, DishOrderItem
 from ..models.shopping import ShoppingItem
 from ..sharing_utils import build_access_filter, build_group_only_filter
+from .notification_service import notify_new_share
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 
@@ -409,6 +412,7 @@ async def create_order(
         for snapshot in snapshots
     ]
     session.add_all(items)
+    await notify_new_share(session, order, actor_id=account_id, domain="menu_order")
     await session.commit()
     await session.refresh(order)
     return order, items
@@ -612,3 +616,341 @@ def sort_dishes(dishes: list[Dish]) -> list[Dish]:
             -(dish.id or 0),
         ),
     )
+
+
+# ==================== 今天吃什么：菜品推荐 ====================
+
+RECOMMEND_DEFAULT_COUNT = 3
+RECOMMEND_MIN_COUNT = 1
+RECOMMEND_MAX_COUNT = 6
+RECOMMEND_RECENT_ORDERS = 30
+RECOMMEND_RECENT_WINDOW_DAYS = 14
+RECOMMEND_HALF_LIFE_DAYS = 2.5
+RECOMMEND_RECENCY_WEIGHT = 2.0
+RECOMMEND_FREQ_WEIGHT = 0.15
+RECOMMEND_FREQ_PENALTY_CAP = 0.6
+RECOMMEND_EXCLUDE_WEIGHT = 5.0
+RECOMMEND_TAG_OVERLAP_WEIGHT = 0.25
+RECOMMEND_TAG_PENALTY_CAP = 0.75
+RECOMMEND_INGREDIENT_OVERLAP_WEIGHT = 0.2
+RECOMMEND_INGREDIENT_PENALTY_CAP = 0.6
+
+# 常见调味料 / 厨房常备品：不算「食材重复」，避免番茄炒蛋和番茄汤被误判
+_PANTRY_STAPLES = frozenset(
+    normalize_name(name)
+    for name in (
+        "盐", "油", "食用油", "糖", "白糖", "冰糖", "生抽", "老抽", "酱油", "料酒",
+        "葱", "小葱", "大葱", "香葱", "姜", "生姜", "蒜", "大蒜", "水", "清水",
+        "淀粉", "生粉", "蚝油", "醋", "陈醋", "香醋", "鸡精", "味精", "胡椒粉",
+        "白胡椒", "黑胡椒", "花椒", "八角", "桂皮", "香叶", "辣椒", "干辣椒",
+        "豆瓣酱", "甜面酱", "番茄酱", "芝麻", "香油", "辣椒油",
+    )
+)
+
+# 一餐的槽位计划：前几项优先保证荤素汤的搭配，菜数多时再增加第二道荤 / 素
+_SLOT_PLANS: dict[int, list[str]] = {
+    1: ["meat", "veg", "soup", "staple", "cold", "other", "dessert", "drink"],
+    2: ["meat", "veg", "soup", "staple", "cold", "other", "dessert", "drink"],
+    3: ["meat", "veg", "soup", "staple", "cold", "other", "dessert", "drink"],
+    4: ["meat", "veg", "soup", "staple", "cold", "dessert", "drink", "other"],
+    5: ["meat", "veg", "soup", "staple", "cold", "meat", "veg", "other", "dessert", "drink"],
+    6: ["meat", "veg", "soup", "staple", "cold", "meat", "veg", "other", "dessert", "drink"],
+}
+_MEAL_ORDER = ["meat", "veg", "soup", "staple", "cold", "other", "dessert", "drink"]
+_SLOT_REASONS = {
+    "meat": "荤菜解馋",
+    "veg": "素菜清爽",
+    "soup": "配个汤羹",
+    "staple": "主食垫肚",
+    "cold": "凉菜开胃",
+    "dessert": "来点甜的",
+    "drink": "配杯饮品",
+    "other": "换个口味",
+}
+
+
+def _as_shanghai(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(SHANGHAI_TZ)
+
+
+def _recommend_seed(
+    group_id: Optional[int],
+    today_iso: str,
+    attempt: int,
+    count: int,
+    exclude_ids: set[int],
+) -> int:
+    material = f"{group_id}:{today_iso}:{attempt}:{count}"
+    if exclude_ids:
+        material += ":" + ",".join(str(i) for i in sorted(exclude_ids))
+    return int(hashlib.sha256(material.encode("utf-8")).hexdigest()[:16], 16)
+
+
+async def recommend_dishes(
+    session: AsyncSession,
+    account_id: str,
+    group_id: Optional[int],
+    count: int = RECOMMEND_DEFAULT_COUNT,
+    attempt: int = 0,
+    exclude_ids: Optional[set[int]] = None,
+    *,
+    now: Optional[datetime] = None,
+    seed: Optional[int] = None,
+) -> dict[str, Any]:
+    """「今天吃什么」推荐：按荤素汤搭配挑菜，避开最近点过的菜。
+
+    同一天 + 同一 attempt 的结果是确定的（同输入 → 同一批推荐）；
+    前端点「换一批」时递增 attempt 并把上一批菜品放进 exclude_ids。
+    """
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        count = RECOMMEND_DEFAULT_COUNT
+    count = max(RECOMMEND_MIN_COUNT, min(RECOMMEND_MAX_COUNT, count))
+    try:
+        attempt = max(0, int(attempt))
+    except (TypeError, ValueError):
+        attempt = 0
+    excluded: set[int] = set()
+    for value in exclude_ids or set():
+        try:
+            excluded.add(int(value))
+        except (TypeError, ValueError):
+            continue
+
+    empty: dict[str, Any] = {
+        "items": [],
+        "count": 0,
+        "attempt": attempt,
+        "limited": False,
+        "fallback": False,
+        "message": None,
+        "seed": seed or 0,
+    }
+
+    if group_id is None:
+        empty["message"] = "请先加入家庭组，菜品会共享给全家人"
+        return empty
+
+    candidates = list(
+        (
+            await session.execute(
+                select(Dish).where(
+                    build_group_only_filter(Dish, group_id),
+                    Dish.available == True,  # noqa: E712
+                )
+            )
+        ).scalars().all()
+    )
+    candidates.sort(key=lambda dish: dish.id)
+    if not candidates:
+        empty["message"] = "菜单库还没有可点的菜，先去商家管理上传几道吧"
+        return empty
+
+    now_local = now or now_shanghai()
+    if now_local.tzinfo is None:
+        now_local = now_local.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        now_local = now_local.astimezone(SHANGHAI_TZ)
+
+    # ---------- 最近点单历史（只统计当前账号可见的菜单） ----------
+    by_id = {dish.id: dish for dish in candidates}
+    by_name = {normalize_name(dish.name): dish for dish in candidates}
+
+    last_ordered_at: dict[int, datetime] = {}
+    recent_order_ids: dict[int, set[int]] = {}
+    oldest_window = now_local - timedelta(days=RECOMMEND_RECENT_WINDOW_DAYS)
+
+    orders = list(
+        (
+            await session.execute(
+                select(DishOrder)
+                .where(build_access_filter(DishOrder, account_id, group_id))
+                .order_by(DishOrder.created_at.desc(), DishOrder.id.desc())
+                .limit(RECOMMEND_RECENT_ORDERS)
+            )
+        ).scalars().all()
+    )
+    if orders:
+        items_by_order = await fetch_items_by_order_ids(
+            session, [order.id for order in orders]
+        )
+        for order in orders:
+            ordered_at = _as_shanghai(order.created_at)
+            if ordered_at is None:
+                continue
+            for item in items_by_order.get(order.id, []):
+                dish: Optional[Dish] = None
+                if item.dish_id is not None:
+                    dish = by_id.get(item.dish_id)
+                if dish is None:
+                    dish = by_name.get(normalize_name(item.dish_name))
+                if dish is None:
+                    continue
+                dish_id = dish.id
+                previous = last_ordered_at.get(dish_id)
+                if previous is None or ordered_at > previous:
+                    last_ordered_at[dish_id] = ordered_at
+                if ordered_at >= oldest_window:
+                    recent_order_ids.setdefault(dish_id, set()).add(order.id)
+
+    def age_days(dish_id: int) -> Optional[float]:
+        ordered_at = last_ordered_at.get(dish_id)
+        if ordered_at is None:
+            return None
+        return max(0.0, (now_local - ordered_at).total_seconds() / 86400.0)
+
+    recency_penalty: dict[int, float] = {}
+    freq_penalty: dict[int, float] = {}
+    for dish in candidates:
+        age = age_days(dish.id)
+        if age is None:
+            recency_penalty[dish.id] = 0.0
+        else:
+            recency_penalty[dish.id] = RECOMMEND_RECENCY_WEIGHT * (
+                0.5 ** (age / RECOMMEND_HALF_LIFE_DAYS)
+            )
+        freq_penalty[dish.id] = min(
+            RECOMMEND_FREQ_PENALTY_CAP,
+            RECOMMEND_FREQ_WEIGHT * len(recent_order_ids.get(dish.id, set())),
+        )
+
+    # ---------- 同一天同一批次的确定性随机抖动 ----------
+    if seed is None:
+        seed = _recommend_seed(
+            group_id, now_local.date().isoformat(), attempt, count, excluded
+        )
+    rng = random.Random(seed)
+    jitter = {dish.id: rng.random() for dish in candidates}
+
+    dish_tags: dict[int, set[str]] = {
+        dish.id: {normalize_name(tag) for tag in tags_from_json(dish.tags) if tag}
+        for dish in candidates
+    }
+    dish_ingredients: dict[int, set[str]] = {}
+    for dish in candidates:
+        names = set()
+        for ingredient in ingredients_from_json(dish.ingredients):
+            key = normalize_name(str(ingredient.get("name") or ""))
+            if key and key not in _PANTRY_STAPLES:
+                names.add(key)
+        dish_ingredients[dish.id] = names
+
+    # ---------- 按槽位挑菜 ----------
+    plan = _SLOT_PLANS[count]
+    selected: list[dict[str, Any]] = []
+    used_ids: set[int] = set()
+    used_categories: set[str] = set()
+    selected_tags: set[str] = set()
+    selected_ingredients: set[str] = set()
+    fallback_used = False
+
+    for preferred in plan:
+        if len(selected) >= count:
+            break
+        remaining = [dish for dish in candidates if dish.id not in used_ids]
+        if not remaining:
+            break
+
+        def in_category(category: str) -> list[Dish]:
+            return [dish for dish in remaining if dish.category == category]
+
+        slot_category: Optional[str] = None
+        if in_category(preferred):
+            slot_category = preferred
+        else:
+            fallback_used = True
+            for category in plan:
+                if category not in used_categories and in_category(category):
+                    slot_category = category
+                    break
+            if slot_category is None:
+                for category in _MEAL_ORDER:
+                    if in_category(category):
+                        slot_category = category
+                        break
+            if slot_category is None:
+                slot_category = remaining[0].category
+
+        pool = in_category(slot_category)
+
+        def score(dish: Dish) -> float:
+            value = jitter[dish.id] - recency_penalty[dish.id] - freq_penalty[dish.id]
+            tag_overlap = len(dish_tags[dish.id] & selected_tags)
+            value -= min(
+                RECOMMEND_TAG_PENALTY_CAP,
+                RECOMMEND_TAG_OVERLAP_WEIGHT * tag_overlap,
+            )
+            ingredient_overlap = len(dish_ingredients[dish.id] & selected_ingredients)
+            value -= min(
+                RECOMMEND_INGREDIENT_PENALTY_CAP,
+                RECOMMEND_INGREDIENT_OVERLAP_WEIGHT * ingredient_overlap,
+            )
+            if dish.id in excluded:
+                value -= RECOMMEND_EXCLUDE_WEIGHT
+            return value
+
+        pool.sort(key=lambda dish: (-score(dish), dish.id))
+        chosen = pool[0]
+        used_ids.add(chosen.id)
+        used_categories.add(slot_category)
+
+        shared_tags = len(dish_tags[chosen.id] & selected_tags)
+        shared_ingredients = len(dish_ingredients[chosen.id] & selected_ingredients)
+        overlap = shared_tags > 0 or shared_ingredients > 0
+        age = age_days(chosen.id)
+        recent = age is not None and age < 2.0
+
+        slot_phrase = _SLOT_REASONS.get(slot_category, "换换口味")
+        if age is None:
+            recency_phrase = "最近没点过，尝个鲜"
+        elif age >= 7:
+            recency_phrase = f"{int(age)} 天没吃了，换换口味"
+        elif age >= 2:
+            recency_phrase = "有些日子没吃了"
+        else:
+            recency_phrase = "最近点过，但可选的菜不多"
+
+        reason_parts = [slot_phrase, recency_phrase]
+        if selected and not overlap:
+            reason_parts.append("和前面的菜不重样")
+
+        selected.append(
+            {
+                "dish": chosen,
+                "slot": slot_category,
+                "slot_label": CATEGORY_LABELS.get(slot_category, "其他"),
+                "reason": "，".join(reason_parts[:3]),
+                "flags": {
+                    "slot": slot_category,
+                    "recent": recent,
+                    "excluded": chosen.id in excluded,
+                    "overlap": overlap,
+                },
+            }
+        )
+        selected_tags |= dish_tags[chosen.id]
+        selected_ingredients |= dish_ingredients[chosen.id]
+
+    messages: list[str] = []
+    limited = len(candidates) < count
+    if limited:
+        messages.append(f"菜单库只有 {len(candidates)} 道可点菜，已全部推荐")
+    if excluded and any(item["dish"].id in excluded for item in selected):
+        messages.append("可点的菜不多，没能完全避开上一批")
+    if selected and all(item["flags"]["recent"] for item in selected):
+        messages.append("最近常点的菜偏多，可以多上传几道新菜")
+
+    return {
+        "items": selected,
+        "count": len(selected),
+        "attempt": attempt,
+        "limited": limited,
+        "fallback": fallback_used or any(item["flags"]["recent"] for item in selected),
+        "message": "；".join(messages) if messages else None,
+        "seed": seed,
+    }

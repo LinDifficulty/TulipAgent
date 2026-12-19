@@ -12,6 +12,7 @@ from ..models.account import Account
 from ..auth import get_current_account
 from ..config import get_settings
 from ..services.rental_service import compute_monthly_breakdown
+from ..services.notification_service import notify_new_share, share_snapshot
 from ..sharing_utils import (
     apply_router_sharing_update,
     build_access_filter, can_access_item, can_modify_item, creator_group_id,
@@ -162,6 +163,8 @@ async def create_meter_reading(
         group_id=account.group_id if (data.scope == "shared" and not data.shared_with) else None,
     )
     db.add(reading)
+    await db.flush()
+    await notify_new_share(db, reading, actor_id=account.id, domain="rental")
     await db.commit()
     await db.refresh(reading)
     return MeterReadingResponse.from_orm_model(reading)
@@ -224,6 +227,8 @@ async def update_meter_reading(
     if not can_modify_item(reading, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此抄表记录")
 
+    before_share = share_snapshot(reading)
+
     if data.reading_date is not None:
         new_date = datetime.strptime(data.reading_date, "%Y-%m-%d").date()
         existing = await db.execute(
@@ -256,6 +261,9 @@ async def update_meter_reading(
     )
 
     reading.updated_at = datetime.now(timezone.utc)
+    await notify_new_share(
+        db, reading, actor_id=account.id, domain="rental", before=before_share
+    )
     await db.commit()
     await db.refresh(reading)
     return MeterReadingResponse.from_orm_model(reading)

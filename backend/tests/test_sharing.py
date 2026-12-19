@@ -256,6 +256,8 @@ AGENT_SHARING_TOOLS = [
     ("shopping_tool", ["scope", "shared_with"]),
     # 家庭小馆
     ("menu_tool", ["scope", "shared_with"]),
+    # 愿望 / 礼物清单（默认不共享，可选指定共享）
+    ("wish_tool", ["scope", "shared_with"]),
     # 租房水电
     ("rental_tool", ["scope", "shared_with"]),
 ]

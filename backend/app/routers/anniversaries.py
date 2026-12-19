@@ -16,6 +16,7 @@ from ..sharing_utils import (
     build_access_filter, can_access_item, can_modify_item, creator_group_id,
     shared_with_to_json, shared_with_from_json,
 )
+from ..services.notification_service import notify_new_share, share_snapshot
 
 router = APIRouter(prefix="/api/anniversaries", tags=["anniversaries"])
 
@@ -91,6 +92,8 @@ async def create_anniversary(
         group_id=account.group_id if (data.scope == "shared" and not data.shared_with) else None,
     )
     db.add(anniversary)
+    await db.flush()
+    await notify_new_share(db, anniversary, actor_id=account.id, domain="anniversary")
     await db.commit()
     await db.refresh(anniversary)
     return AnniversaryResponse.from_orm_model(anniversary)
@@ -145,6 +148,8 @@ async def update_anniversary(
     if not can_modify_item(anniversary, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此纪念日")
 
+    before_share = share_snapshot(anniversary)
+
     if data.title is not None:
         anniversary.title = data.title
     if data.description is not None:
@@ -166,6 +171,9 @@ async def update_anniversary(
     )
 
     anniversary.updated_at = datetime.now(timezone.utc)
+    await notify_new_share(
+        db, anniversary, actor_id=account.id, domain="anniversary", before=before_share
+    )
     await db.commit()
     await db.refresh(anniversary)
     return AnniversaryResponse.from_orm_model(anniversary)

@@ -122,6 +122,12 @@ def create_openai_llm(settings, **kwargs) -> BaseChatModel:
     """创建 OpenAI LLM 实例"""
     chat_openai_cls = _get_chat_openai_cls()
 
+    extra_kwargs: dict[str, Any] = {}
+    if kwargs.get("extra_body"):
+        extra_kwargs["extra_body"] = kwargs["extra_body"]
+    if kwargs.get("reasoning_effort"):
+        extra_kwargs["reasoning_effort"] = kwargs["reasoning_effort"]
+
     return chat_openai_cls(
         model=kwargs.get("model", settings.LLM_MODEL),
         temperature=kwargs.get("temperature", settings.LLM_TEMPERATURE),
@@ -130,6 +136,7 @@ def create_openai_llm(settings, **kwargs) -> BaseChatModel:
         openai_api_base=kwargs.get("base_url", settings.OPENAI_BASE_URL),
         timeout=kwargs.get("timeout", 60),
         max_retries=kwargs.get("max_retries", 2),
+        **extra_kwargs,
     )
 
 
@@ -137,7 +144,9 @@ def create_openai_llm(settings, **kwargs) -> BaseChatModel:
 def create_deepseek_llm(settings, **kwargs) -> BaseChatModel:
     """创建 DeepSeek LLM 实例
 
-    DeepSeek 使用 OpenAI 兼容的 API 格式
+    DeepSeek 使用 OpenAI 兼容的 API 格式。
+    思考模式默认开启且 effort=high；可通过 extra_body={"thinking": {"type": "disabled"}}
+    关闭（电话模式走这条路径，保证最低延迟）。
     """
     chat_openai_cls = _get_chat_openai_cls()
 
@@ -150,6 +159,12 @@ def create_deepseek_llm(settings, **kwargs) -> BaseChatModel:
             "DeepSeek API Key 未配置，请在 .env 文件中设置 DEEPSEEK_API_KEY"
         )
 
+    extra_kwargs: dict[str, Any] = {}
+    if kwargs.get("extra_body"):
+        extra_kwargs["extra_body"] = kwargs["extra_body"]
+    if kwargs.get("reasoning_effort"):
+        extra_kwargs["reasoning_effort"] = kwargs["reasoning_effort"]
+
     return chat_openai_cls(
         model=model,
         temperature=kwargs.get("temperature", settings.LLM_TEMPERATURE),
@@ -158,6 +173,7 @@ def create_deepseek_llm(settings, **kwargs) -> BaseChatModel:
         openai_api_base=base_url,
         timeout=kwargs.get("timeout", 60),
         max_retries=kwargs.get("max_retries", 2),
+        **extra_kwargs,
     )
 
 
@@ -262,6 +278,33 @@ def main_model_supports_vision() -> bool:
             for keyword in ("llava", "vision", "vl", "gemma3", "minicpm-v", "moondream")
         )
     return False
+
+
+def get_call_llm() -> BaseChatModel:
+    """创建电话模式专用 LLM 实例：不使用深度思考，优先最快模型。
+
+    - DeepSeek：使用 DEEPSEEK_CALL_MODEL（默认 deepseek-flash）并显式关闭思考模式
+      （OpenAI 兼容参数 thinking: {"type": "disabled"}），降低首字延迟；
+    - 其他提供商：沿用默认模型（OpenAI 兼容调用同样附带关闭思考参数，
+      不支持的接口会忽略未知字段）。
+    """
+    settings = get_settings()
+    provider = (settings.LLM_PROVIDER or "deepseek").strip().lower()
+    disabled_thinking = {"thinking": {"type": "disabled"}}
+
+    if provider == "deepseek":
+        model = (settings.DEEPSEEK_CALL_MODEL or "").strip() or "deepseek-flash"
+        return LLMFactory.create(
+            "deepseek",
+            model=model,
+            extra_body=disabled_thinking,
+        )
+
+    if provider == "openai":
+        return LLMFactory.create("openai", extra_body=disabled_thinking)
+
+    # Ollama 等本地模型不支持 thinking 参数：直接复用默认模型
+    return get_llm()
 
 
 def get_vision_llm() -> BaseChatModel | None:

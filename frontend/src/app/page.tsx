@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/contexts/auth-context";
 import { emitDataChange } from "@/lib/data-events";
@@ -11,15 +11,23 @@ import { WORK_MODULES, type WorkModuleKey } from "@/components/work/work-modules
 import { EventList } from "@/components/events/event-list";
 import { WeeklyCalendar } from "@/components/events/weekly-calendar";
 import { TodoList } from "@/components/todos/todo-list";
-import { PackageList } from "@/components/packages/package-list";
+// 快递功能已停用（保留组件与接口以便日后恢复）
+// import { PackageList } from "@/components/packages/package-list";
 import { AnniversaryList } from "@/components/anniversaries/anniversary-list";
 import { WorkHub } from "@/components/work/work-hub";
 import { WorkLogList } from "@/components/work-logs/work-log-list";
 import { RentalList } from "@/components/rentals/rental-list";
 import { TaskList } from "@/components/tasks/task-list";
 import { ShoppingList } from "@/components/shopping/shopping-list";
+import { WishList } from "@/components/wishes/wish-list";
 import { MenuPage } from "@/components/menu/menu-page";
-import { MessageSquare, Briefcase, ArrowLeft, Loader2, History } from "lucide-react";
+import { NotificationBell } from "@/components/notifications/notification-bell";
+import { GlobalSearchDialog } from "@/components/search/global-search-dialog";
+import { MemoryManagerDialog, OPEN_MEMORY_MANAGER_EVENT } from "@/components/memory/memory-manager-dialog";
+import { OPEN_GLOBAL_SEARCH_EVENT } from "@/components/search/global-search-dialog";
+import type { NotificationLink } from "@/lib/api";
+import { consumePendingNotificationLink } from "@/lib/native-bridge";
+import { MessageSquare, Briefcase, ArrowLeft, Loader2, History, Search } from "lucide-react";
 import { UserMenu } from "@/components/profile/user-menu";
 
 type WorkView = null | WorkModuleKey;
@@ -78,12 +86,13 @@ function WorkContent({
           </div>
         )}
         {workView === "todos" && <TodoList />}
-        {workView === "packages" && <PackageList />}
+        {/* {workView === "packages" && <PackageList />} 快递功能已停用 */}
         {workView === "anniversaries" && <AnniversaryList />}
         {workView === "worklogs" && <WorkLogList />}
         {workView === "rentals" && <RentalList />}
         {workView === "tasks" && <TaskList />}
         {workView === "shopping" && <ShoppingList />}
+        {workView === "wishes" && <WishList />}
         {workView === "menu" && <MenuPage />}
       </div>
     </div>
@@ -96,6 +105,8 @@ export default function Home() {
   const [activeTab, setActiveTab] = useState<"chat" | "work">("chat");
   const [workView, setWorkView] = useState<WorkView>(null);
   const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
 
   // 会话管理：从 localStorage 恢复上次会话 ID
   const [sessionId, setSessionId] = useState<string | null>(() => {
@@ -154,19 +165,98 @@ export default function Home() {
 
   // 点击进入子页面时触发对应组件实例从数据库拉取最新数据
   useEffect(() => {
-    if (workView === "packages") {
-      emitDataChange("packages");
-    }
+    // if (workView === "packages") { // 快递功能已停用
+    //   emitDataChange("packages");
+    // }
     if (workView === "tasks") {
       emitDataChange("tasks");
     }
     if (workView === "shopping") {
       emitDataChange("shopping");
     }
+    if (workView === "wishes") {
+      emitDataChange("wishes");
+    }
     if (workView === "menu") {
       emitDataChange("menu");
     }
   }, [workView]);
+
+  // 通知 / 全局搜索结果的跳转
+  const handleNavigateLink = (link: NotificationLink | null | undefined) => {
+    if (!link) return;
+    if (link.dialog === "memory") {
+      setMemoryOpen(true);
+      return;
+    }
+    if (link.tab === "chat") {
+      setActiveTab("chat");
+      if (link.session_id) {
+        handleSelectSession(link.session_id);
+      }
+      return;
+    }
+    if (link.module && WORK_MODULES.some((module) => module.key === link.module)) {
+      setActiveTab("work");
+      setWorkView(link.module as WorkModuleKey);
+    }
+  };
+
+  // 保持最新跳转函数的引用，供只注册一次的原生通知点击监听使用
+  const navigateRef = useRef<(link: NotificationLink | null | undefined) => void>(
+    () => {}
+  );
+  useEffect(() => {
+    navigateRef.current = handleNavigateLink;
+  });
+
+  // 系统通知点击 → 打开 App 后跳转到对应模块（Android 原生壳派发窗口事件或写入待处理链接）
+  useEffect(() => {
+    const onOpenNotificationLink = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (!detail || typeof detail !== "string") return;
+      try {
+        const link = JSON.parse(detail) as NotificationLink;
+        void consumePendingNotificationLink();
+        navigateRef.current(link);
+      } catch {
+        // 忽略非法的链接数据
+      }
+    };
+    window.addEventListener("tulip:open-notification-link", onOpenNotificationLink);
+    if (isAuthenticated) {
+      void consumePendingNotificationLink().then((raw) => {
+        if (!raw) return;
+        try {
+          navigateRef.current(JSON.parse(raw) as NotificationLink);
+        } catch {
+          // 忽略非法的链接数据
+        }
+      });
+    }
+    return () =>
+      window.removeEventListener("tulip:open-notification-link", onOpenNotificationLink);
+  }, [isAuthenticated]);
+
+  // 全局入口事件：搜索快捷键 / 用户菜单「长期记忆」
+  useEffect(() => {
+    const onOpenSearch = () => setSearchOpen(true);
+    const onOpenMemory = () => setMemoryOpen(true);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener(OPEN_GLOBAL_SEARCH_EVENT, onOpenSearch);
+    window.addEventListener(OPEN_MEMORY_MANAGER_EVENT, onOpenMemory);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener(OPEN_GLOBAL_SEARCH_EVENT, onOpenSearch);
+      window.removeEventListener(OPEN_MEMORY_MANAGER_EVENT, onOpenMemory);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
 
   const handleTabChange = (tab: "chat" | "work") => {
     setActiveTab(tab);
@@ -249,6 +339,14 @@ export default function Home() {
 
         {/* 底部用户功能区 */}
         <div className="border-t border-border p-2 flex flex-col items-center gap-2">
+          <NotificationBell onNavigate={handleNavigateLink} />
+          <button
+            onClick={() => setSearchOpen(true)}
+            className="p-1.5 rounded-lg transition-all text-muted-foreground hover:text-primary hover:bg-primary/10"
+            title="全局搜索 (Ctrl+K)"
+          >
+            <Search className="h-4 w-4" />
+          </button>
           <UserMenu />
           <button
             onClick={() => setHistoryDialogOpen(true)}
@@ -295,13 +393,23 @@ export default function Home() {
                   {account?.nickname}
                 </span>
               </div>
-              <button
-                onClick={() => setHistoryDialogOpen(true)}
-                className="p-1.5 rounded-lg transition-all text-muted-foreground hover:text-primary"
-                title="聊天记录"
-              >
-                <History className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-1">
+                <NotificationBell onNavigate={handleNavigateLink} />
+                <button
+                  onClick={() => setSearchOpen(true)}
+                  className="p-1.5 rounded-lg transition-all text-muted-foreground hover:text-primary"
+                  title="全局搜索"
+                >
+                  <Search className="h-4 w-4" />
+                </button>
+                <button
+                  onClick={() => setHistoryDialogOpen(true)}
+                  className="p-1.5 rounded-lg transition-all text-muted-foreground hover:text-primary"
+                  title="聊天记录"
+                >
+                  <History className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           )}
 
@@ -370,6 +478,19 @@ export default function Home() {
         onSelectSession={handleSelectSession}
         onNewConversation={handleNewConversation}
         activeSessionId={sessionId}
+      />
+
+      {/* 全局搜索 */}
+      <GlobalSearchDialog
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        onNavigate={handleNavigateLink}
+      />
+
+      {/* 长期记忆管理 */}
+      <MemoryManagerDialog
+        open={memoryOpen}
+        onClose={() => setMemoryOpen(false)}
       />
 
     </div>

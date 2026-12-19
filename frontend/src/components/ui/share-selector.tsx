@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { getGroupMembers, GroupMember } from "@/lib/api";
+import { useAuth } from "@/contexts/auth-context";
 import { Users, User } from "lucide-react";
 
 interface ShareSelectorProps {
@@ -9,6 +10,12 @@ interface ShareSelectorProps {
   sharedWith: string[];
   onScopeChange: (scope: string) => void;
   onSharedWithChange: (sharedWith: string[]) => void;
+  /**
+   * 仅支持「不共享 / 指定共享」两种模式（例如愿望清单）：
+   * 不提供「组内共享」选项，共享模式下只展示成员多选列表。
+   * 选中为空时不会被视为组内共享（保存前由表单校验拦截）。
+   */
+  targetedOnly?: boolean;
 }
 
 export function ShareSelector({
@@ -16,10 +23,13 @@ export function ShareSelector({
   sharedWith,
   onScopeChange,
   onSharedWithChange,
+  targetedOnly = false,
 }: ShareSelectorProps) {
+  const { account } = useAuth();
   const [members, setMembers] = useState<GroupMember[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(false);
 
+  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     // 只在切换到共享模式时加载组成员
     if (scope === "shared") {
@@ -30,8 +40,9 @@ export function ShareSelector({
         .finally(() => setLoadingMembers(false));
     }
   }, [scope]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
-  const isGroupShared = scope === "shared" && sharedWith.length === 0;
+  const isGroupShared = !targetedOnly && scope === "shared" && sharedWith.length === 0;
 
   const handleToggleGroup = () => {
     if (isGroupShared) {
@@ -49,6 +60,113 @@ export function ShareSelector({
       onSharedWithChange([...sharedWith, memberId]);
     }
   };
+
+  const renderMemberRow = (id: string, label: string, extraNote?: string) => (
+    <label
+      key={id}
+      className={`flex items-center gap-3 px-3 py-2 rounded-lg cursor-pointer transition-all duration-150 ${
+        sharedWith.includes(id)
+          ? "bg-emerald-100/60 dark:bg-emerald-900/25 border border-emerald-200/60 dark:border-emerald-800/30"
+          : "hover:bg-muted/50 border border-transparent"
+      }`}
+    >
+      <input
+        type="checkbox"
+        checked={sharedWith.includes(id)}
+        onChange={() => handleToggleMember(id)}
+        className="h-4 w-4 rounded border-muted-foreground/30 text-emerald-500 focus:ring-emerald-500/20"
+      />
+      <User className="h-4 w-4 text-muted-foreground" />
+      <span className="text-sm text-foreground">{label}</span>
+      {extraNote && (
+        <span className="text-[10px] text-amber-600 dark:text-amber-400 ml-auto">
+          {extraNote}
+        </span>
+      )}
+    </label>
+  );
+
+  const listedMemberIds = new Set(members.map((m) => String(m.id)));
+  // 已选中但不在可选成员列表里的 ID（例如管理员代改时自己是共享对象，
+  // 或成员已移出家庭组/被停用），仍展示出来以便取消勾选。
+  const unlistedSharedIds = sharedWith.filter((id) => !listedMemberIds.has(id));
+
+  const memberList = loadingMembers ? (
+    <div className="space-y-1.5 py-1">
+      {[1, 2].map((i) => (
+        <div key={i} className="h-9 rounded-lg shimmer bg-muted/30" />
+      ))}
+    </div>
+  ) : members.length === 0 && unlistedSharedIds.length === 0 ? (
+    <p className="text-xs text-muted-foreground/60 text-center py-2">
+      暂无其他组成员
+    </p>
+  ) : (
+    <>
+      {members.map((member) =>
+        renderMemberRow(String(member.id), member.nickname)
+      )}
+      {unlistedSharedIds.map((id) => {
+        const isSelf = String(account?.id) === id;
+        return renderMemberRow(
+          id,
+          isSelf ? `自己（${account?.nickname || id}）` : `用户${id}`,
+          isSelf ? undefined : "不在当前成员列表"
+        );
+      })}
+    </>
+  );
+
+  if (targetedOnly) {
+    return (
+      <div>
+        <label className="block text-sm font-medium text-foreground mb-1.5">
+          可见范围
+        </label>
+        <div className="flex gap-2 mb-2">
+          {[
+            { value: "personal", label: "不共享" },
+            { value: "shared", label: "共享给指定成员" },
+          ].map((s) => (
+            <button
+              key={s.value}
+              type="button"
+              onClick={() => onScopeChange(s.value)}
+              className={`flex-1 px-3 py-2 rounded-lg text-sm font-medium border transition-all duration-200 ${
+                scope === s.value
+                  ? "bg-blue-100 text-blue-600 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800/30"
+                  : "bg-background text-muted-foreground border-border hover:border-primary/40"
+              }`}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+        {scope === "shared" ? (
+          <div className="p-3 rounded-lg border border-border bg-muted/30 space-y-1.5 animate-fade-in-up">
+            <p className="text-[11px] font-medium text-muted-foreground mb-1.5">
+              仅选中的成员可见（不支持组内共享），可多选
+            </p>
+            {memberList}
+            {sharedWith.length === 0 && members.length > 0 && (
+              <p className="text-[10px] text-amber-600 dark:text-amber-400 pt-1 text-center">
+                请至少选择一位共享对象
+              </p>
+            )}
+            {sharedWith.length > 0 && (
+              <p className="text-[10px] text-muted-foreground/60 pt-1 text-center">
+                已选择 {sharedWith.length} 位成员
+              </p>
+            )}
+          </div>
+        ) : (
+          <p className="text-[11px] text-muted-foreground/60 px-1">
+            仅自己可见，不会共享给其他成员
+          </p>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div>
@@ -116,47 +234,12 @@ export function ShareSelector({
           </div>
 
           {/* 组成员列表 */}
-          {loadingMembers ? (
-            <div className="space-y-1.5 py-1">
-              {[1, 2].map((i) => (
-                <div
-                  key={i}
-                  className="h-9 rounded-lg shimmer bg-muted/30"
-                />
-              ))}
-            </div>
-          ) : members.length === 0 ? (
-            <p className="text-xs text-muted-foreground/60 text-center py-2">
-              暂无其他组成员
-            </p>
-          ) : (
-            members.map((member) => (
-              <label
-                key={member.id}
-                className={`flex items-center gap-3 px-3 py-2 rounded-lg cursor-pointer transition-all duration-150 ${
-                  sharedWith.includes(String(member.id))
-                    ? "bg-emerald-100/60 dark:bg-emerald-900/25 border border-emerald-200/60 dark:border-emerald-800/30"
-                    : "hover:bg-muted/50 border border-transparent"
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={sharedWith.includes(String(member.id))}
-                  onChange={() => handleToggleMember(String(member.id))}
-                  className="h-4 w-4 rounded border-muted-foreground/30 text-emerald-500 focus:ring-emerald-500/20"
-                />
-                <User className="h-4 w-4 text-muted-foreground" />
-                <span className="text-sm text-foreground">
-                  {member.nickname}
-                </span>
-              </label>
-            ))
-          )}
+          {memberList}
 
           {/* 提示信息 */}
           {!isGroupShared && sharedWith.length === 0 && members.length > 0 && (
             <p className="text-[10px] text-amber-600 dark:text-amber-400 pt-1 text-center">
-              请至少选择一个共享对象，或选择"组内共享"
+              请至少选择一个共享对象，或选择&quot;组内共享&quot;
             </p>
           )}
           {sharedWith.length > 0 && (

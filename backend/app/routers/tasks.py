@@ -18,6 +18,7 @@ from ..sharing_utils import (
     shared_with_to_json,
     shared_with_from_json,
 )
+from ..services.notification_service import notify_new_share, share_snapshot
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
@@ -172,6 +173,8 @@ async def create_task(
         ),
     )
     db.add(task)
+    await db.flush()
+    await notify_new_share(db, task, actor_id=account.id, domain="task")
     await db.commit()
     await db.refresh(task)
     return TaskResponse.from_orm_model(task)
@@ -230,6 +233,7 @@ async def update_task(
     if not can_modify_item(task, account.id, account.role == "admin"):
         raise HTTPException(status_code=403, detail="无权修改此工作任务")
 
+    before_share = share_snapshot(task)
     fields = data.model_fields_set
 
     if "content" in fields and data.content is not None:
@@ -282,6 +286,9 @@ async def update_task(
             )
 
     task.updated_at = datetime.now(timezone.utc)
+    await notify_new_share(
+        db, task, actor_id=account.id, domain="task", before=before_share
+    )
     await db.commit()
     await db.refresh(task)
     return TaskResponse.from_orm_model(task)

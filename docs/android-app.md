@@ -22,7 +22,7 @@ frontend/
 | 应用名 | TulipAgent |
 | 包名 | `com.tulipagent.app` |
 | 加载地址 | `http://47.93.205.87/`（见 `frontend/capacitor.config.ts`） |
-| 版本 | `frontend/android/version.properties`（当前 versionCode 2 / versionName 1.1） |
+| 版本 | `frontend/android/version.properties`（当前 versionCode 3 / versionName 1.2） |
 | 签名 | release 签名（`frontend/android/keystore/tulipagent-release.jks`，不进仓库） |
 | 网络 | 允许明文 HTTP（后端与前端暂未配置 SSL） |
 | 图标 / 启动图 | 原版 logo（`src/app/icon.png`，脚本会自动清理棋盘格背景与水印） |
@@ -140,6 +140,31 @@ npm run android:build    # 命令行构建 debug APK
 > 远程加载模式下地址被编进 APK，换域名 / 换 IP 需要重新打包。
 > 以后配置 HTTPS 时，把地址改成 `https://你的域名/`，并可删除 `cleartext: true`
 > 与 `AndroidManifest.xml` 中的 `android:usesCleartextTraffic="true"`。
+
+## 本地通知 / 离线快照 / 语音通话（原生插件 LocalNotify）
+
+原生壳内置本地 Capacitor 插件 `LocalNotify`（`LocalNotifyPlugin.java`），对应前端
+`frontend/src/lib/native-bridge.ts`（普通浏览器中全部为空操作）：
+
+- **系统本地通知**：网页前台轮询发现新通知时调用 `showNotification` 立即弹出系统通知；
+  点击通知通过 Intent extra `tulip_link` 打开 App，`MainActivity` 派发窗口事件
+  `tulip:open-notification-link`（冷启动时写入 `pending_link`，网页加载后读取）跳转到对应模块。
+- **后台轮询**：登录后前端把 `apiBase` 与 token 写入原生 `SharedPreferences("tulip_native")`，
+  `NotificationPoller` 通过 `AlarmManager` 约每 15 分钟唤醒 `NotificationPollReceiver`，
+  拉取 `/api/notifications/?unread_only=true&limit=10`，有新的未读通知就弹系统通知（同一条只提醒一次），
+  同时刷新 `/api/offline/snapshot` 离线快照。开机后自动恢复轮询（`RECEIVE_BOOT_COMPLETED`）。
+- **离线快照**：服务器不可达时展示的 `android-web/index.html` 兜底页会调用
+  `LocalNotify.getOfflineSnapshot()` 展示最近一次缓存的只读数据（日程、待办、纪念日、任务、
+  购物、愿望、菜品、未读通知、长期记忆），所有写操作仍需联网。
+- **原生录音（电话模式）**：远程加载的是明文 HTTP 页面，Android WebView 没有 `getUserMedia`；
+  电话模式改由 `VoiceCapture` 使用 `AudioRecord` 持续采集 16kHz 单声道 16-bit PCM（优先
+  `VOICE_COMMUNICATION` 音源以启用系统回声消除，AI 播报时可直接开口打断），网页通过
+  `startVoiceStream` / `pullVoiceChunk`（约每 80ms 取一次增量）/ `stopVoiceStream` 拉取 PCM，
+  在本地断句（VAD）后把每段语音封装成 WAV 上传到 `/api/voice/transcribe`。
+  旧的一次性接口 `startVoiceCapture` / `stopVoiceCapture` 仍保留；TTS 播报走网页 `Audio`，不受影响。
+- **新权限**：`POST_NOTIFICATIONS`（Android 13+ 运行时申请，首次打开通知中心时弹窗）、
+  `RECEIVE_BOOT_COMPLETED`、`RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`。
+- 升级到 1.2 需重新构建并发布 APK（`VERSION_CODE` 已递增到 3）。
 
 ## 工作原理与注意事项
 

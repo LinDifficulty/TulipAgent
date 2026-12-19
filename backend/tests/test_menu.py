@@ -897,3 +897,156 @@ async def test_upload_image_requires_auth(client: AsyncClient):
         files={"file": ("photo.jpg", JPEG_BYTES, "image/jpeg")},
     )
     assert response.status_code == 401
+
+
+# ==================== 今天吃什么（菜品推荐） ====================
+
+
+@pytest.mark.asyncio
+async def test_recommend_balances_categories_and_is_deterministic(
+    client: AsyncClient, menu_accounts
+):
+    """推荐按「荤 + 素 + 汤」搭配；同一天同一批次结果确定"""
+    await create_dish(client, name="红烧肉", category="meat", tags=["下饭"])
+    await create_dish(client, name="清炒时蔬", category="veg", tags=["清淡"])
+    await create_dish(client, name="番茄蛋汤", category="soup", tags=["清淡"])
+    await create_dish(client, name="米饭", category="staple", tags=[])
+
+    resp = await client.get("/api/menu/recommend?count=3", headers=auth("menu_user"))
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["count"] == 3
+    assert data["limited"] is False
+    assert [item["slot"] for item in data["items"]] == ["meat", "veg", "soup"]
+    assert {item["dish"]["name"] for item in data["items"]} == {
+        "红烧肉",
+        "清炒时蔬",
+        "番茄蛋汤",
+    }
+    for item in data["items"]:
+        assert item["dish"]["available"] is True
+        assert item["slot_label"]
+        assert item["reason"]
+        assert "dish" in item
+
+    again = (
+        await client.get("/api/menu/recommend?count=3", headers=auth("menu_user"))
+    ).json()
+    assert [i["dish"]["id"] for i in again["items"]] == [
+        i["dish"]["id"] for i in data["items"]
+    ]
+
+    # 只推荐 2 道时是 荤 + 素
+    two = (
+        await client.get("/api/menu/recommend?count=2&attempt=1", headers=auth("menu_user"))
+    ).json()
+    assert [item["slot"] for item in two["items"]] == ["meat", "veg"]
+
+
+@pytest.mark.asyncio
+async def test_recommend_avoids_recent_orders_and_excluded_ids(
+    client: AsyncClient, menu_accounts
+):
+    """最近点过的菜会被避开；exclude_ids 让「换一批」换掉上一批"""
+    old_meat = await create_dish(
+        client,
+        name="宫保鸡丁",
+        category="meat",
+        ingredients=[{"name": "鸡肉", "amount": "300g"}],
+    )
+    new_meat = await create_dish(
+        client,
+        name="回锅肉",
+        category="meat",
+        ingredients=[{"name": "五花肉", "amount": "300g"}],
+    )
+    veg = await create_dish(client, name="清炒时蔬", category="veg")
+    soup = await create_dish(client, name="紫菜蛋花汤", category="soup")
+
+    # 今天点过宫保鸡丁
+    await create_order(
+        client, "menu_admin", [{"dish_id": old_meat["id"], "quantity": 1}]
+    )
+
+    data = (
+        await client.get("/api/menu/recommend?count=3", headers=auth("menu_admin"))
+    ).json()
+    by_slot = {item["slot"]: item for item in data["items"]}
+    assert by_slot["meat"]["dish"]["id"] == new_meat["id"]
+    assert by_slot["veg"]["dish"]["id"] == veg["id"]
+    assert by_slot["soup"]["dish"]["id"] == soup["id"]
+
+    # 上一批全部排除后再换一批：肉类没有别的选择，会换回不太常点的宫保鸡丁
+    excluded = ",".join(str(item["dish"]["id"]) for item in data["items"])
+    next_data = (
+        await client.get(
+            f"/api/menu/recommend?count=2&attempt=1&exclude_ids={excluded}",
+            headers=auth("menu_admin"),
+        )
+    ).json()
+    assert next_data["items"][0]["dish"]["id"] == old_meat["id"]
+    assert any(item["dish"]["id"] == veg["id"] for item in next_data["items"])
+    assert "没能完全避开" in (next_data["message"] or "")
+
+
+@pytest.mark.asyncio
+async def test_recommend_edge_cases(client: AsyncClient, menu_accounts):
+    """下架菜不推荐；菜少时提示 limited；无组 / 外组拿不到推荐；参数校验"""
+    await create_dish(client, name="番茄炒蛋", category="veg")
+    await create_dish(client, name="下架的菜", category="meat", available=False)
+
+    data = (
+        await client.get("/api/menu/recommend?count=3", headers=auth("menu_user"))
+    ).json()
+    assert data["limited"] is True
+    assert data["count"] == 1
+    assert [item["dish"]["name"] for item in data["items"]] == ["番茄炒蛋"]
+    assert "只有 1 道" in (data["message"] or "")
+
+    resp = await client.get("/api/menu/recommend", headers=auth("menu_outsider"))
+    assert resp.status_code == 200
+    assert resp.json()["items"] == []
+    assert "家庭组" in (resp.json()["message"] or "")
+
+    resp = await client.get(
+        "/api/menu/recommend", headers=auth("menu_other_family")
+    )
+    assert resp.status_code == 200
+    assert resp.json()["items"] == []
+
+    assert (
+        await client.get("/api/menu/recommend?count=0", headers=auth("menu_user"))
+    ).status_code == 422
+    assert (
+        await client.get("/api/menu/recommend?count=7", headers=auth("menu_user"))
+    ).status_code == 422
+    assert (
+        await client.get(
+            "/api/menu/recommend?exclude_ids=a,b", headers=auth("menu_user")
+        )
+    ).status_code == 422
+    assert (await client.get("/api/menu/recommend")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_agent_menu_tool_recommend(menu_accounts, menu_tool_context):
+    """Agent 的 menu_tool 支持 recommend 动作，并返回可继续点菜的菜品 ID"""
+    from backend.app.agent.tools import menu_tool
+
+    for name, category in (("红烧肉", "meat"), ("清炒时蔬", "veg"), ("番茄蛋汤", "soup")):
+        result = await menu_tool.ainvoke(
+            {"action": "add_dish", "name": name, "category": category}
+        )
+        assert "已把" in result
+
+    result = await menu_tool.ainvoke({"action": "recommend", "count": 3})
+    assert "今天吃什么" in result
+    assert "推荐 3 道" in result
+    assert "红烧肉" in result and "清炒时蔬" in result and "番茄蛋汤" in result
+    assert "create_order" in result
+
+    result = await menu_tool.ainvoke({"action": "recommend", "count": 2, "attempt": 1})
+    assert "推荐 2 道" in result
+
+    result = await menu_tool.ainvoke({"action": "recommend", "exclude_ids": "a"})
+    assert "exclude_ids" in result

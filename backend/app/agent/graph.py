@@ -12,7 +12,8 @@ from ..models.account import Account
 from ..models.memory import Memory
 from .tools import get_all_tools
 from .prompts import get_system_prompt
-from .llm_factory import get_llm
+from .context import current_call_scenario
+from .llm_factory import get_llm, get_call_llm
 from .memory_utils import (
     FALLBACK_MEMORY_COUNT,
     MAX_MEMORY_CONTEXT,
@@ -134,6 +135,13 @@ def create_agent_graph():
     llm = get_llm()
     llm_with_tools = llm.bind_tools(tools)
 
+    # 电话模式专用 LLM：强制关闭深度思考并使用最快模型（低延迟优先）
+    try:
+        call_llm_with_tools = get_call_llm().bind_tools(tools)
+    except Exception:
+        logger.warning("Failed to create call-mode LLM, falling back to main model", exc_info=True)
+        call_llm_with_tools = llm_with_tools
+
     # 工具节点：工具异常转为错误消息反馈给 LLM，避免单次工具失败中断整轮对话
     tool_node = ToolNode(tools, handle_tool_errors=True)
 
@@ -151,18 +159,21 @@ def create_agent_graph():
         user_message = _last_user_message(messages)
         memory_context = await _get_memory_context(account_id, group_id, user_message)
 
-        # 构建系统提示
+        # 构建系统提示（电话模式下附加口语化/简短播报要求）
+        call_scenario = current_call_scenario.get()
         system_prompt = get_system_prompt(
             user_info=f"当前用户：{user_name}",
             memory_context=memory_context,
+            call_scenario=call_scenario,
         )
 
         # 添加系统消息
         if not messages or not isinstance(messages[0], SystemMessage):
             messages = [SystemMessage(content=system_prompt)] + list(messages)
 
-        # 调用 LLM
-        response = await llm_with_tools.ainvoke(messages)
+        # 调用 LLM（电话模式使用关闭深度思考的快速模型）
+        active_llm = call_llm_with_tools if call_scenario else llm_with_tools
+        response = await active_llm.ainvoke(messages)
         # 诊断日志：记录 LLM 是否返回了工具调用
         has_tool_calls = bool(getattr(response, "tool_calls", None))
         if has_tool_calls:

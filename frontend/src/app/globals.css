@@ -176,8 +176,10 @@ body {
     min-height: 44px;
     min-width: 44px;
   }
-  button + button,
-  [role="button"] + [role="button"] {
+  /* 相邻按钮之间留出间距；菜单项是纵向排列的，不能加左间距，
+     否则第二项起会整体右移，分割线和内容错位，还会被菜单容器的 overflow-hidden 裁掉右侧 */
+  button + button:not([role="menuitem"]),
+  [role="button"] + [role="button"]:not([role="menuitem"]) {
     margin-left: 4px;
   }
 }
@@ -529,4 +531,70 @@ body {
 .markdown-body pre code {
   background: transparent;
   padding: 0;
+}
+
+/* ========== 电话模式 ========== */
+.call-screen-bg {
+  background:
+    radial-gradient(120% 75% at 12% 0%, #fbd5ea 0%, rgba(251, 213, 234, 0) 55%),
+    radial-gradient(110% 70% at 88% 6%, #d8d1ff 0%, rgba(216, 209, 255, 0) 55%),
+    radial-gradient(130% 85% at 50% 105%, #d3e4ff 0%, rgba(211, 228, 255, 0) 60%),
+    linear-gradient(180deg, #f9e3f3 0%, #ebe2fb 45%, #e3e9fd 100%);
+}
+
+.call-orb {
+  background: radial-gradient(
+    circle at 30% 24%,
+    #ffe0ee 0%,
+    #f7b8ea 26%,
+    #c8a4ff 54%,
+    #ffb59c 78%,
+    #ffd4c4 100%
+  );
+  box-shadow:
+    0 0 70px rgba(236, 160, 224, 0.55),
+    0 0 24px rgba(255, 255, 255, 0.65) inset;
+  animation: call-orb-breathe 4.2s ease-in-out infinite;
+}
+
+.call-orb-active {
+  animation: call-orb-speaking 1.1s ease-in-out infinite;
+}
+
+.call-ring {
+  border: 1.5px solid rgba(255, 255, 255, 0.65);
+  animation: call-ring 2.8s ease-out infinite;
+}
+
+.call-dot {
+  animation: call-dot 1.2s ease-in-out infinite;
+}
+
+.call-mic-live {
+  animation: call-mic-pulse 1.6s ease-out infinite;
+}
+
+@keyframes call-orb-breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.045); }
+}
+
+@keyframes call-orb-speaking {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.09); }
+}
+
+@keyframes call-ring {
+  0% { transform: scale(0.82); opacity: 0.7; }
+  100% { transform: scale(1.42); opacity: 0; }
+}
+
+@keyframes call-dot {
+  0%, 100% { opacity: 0.25; transform: translateY(0); }
+  50% { opacity: 0.95; transform: translateY(-3px); }
+}
+
+@keyframes call-mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.7); }
+  50% { box-shadow: 0 0 0 10px rgba(255, 255, 255, 0); }
 }

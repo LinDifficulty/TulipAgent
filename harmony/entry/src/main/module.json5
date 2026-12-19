@@ -36,6 +36,28 @@
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
+      },
+      {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:microphone_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "EntryWorkScheduler",
+        "srcEntry": "./ets/workability/EntryWorkScheduler.ets",
+        "description": "$string:work_scheduler_desc",
+        "type": "workScheduler",
+        "exported": false
       }
     ]
   }

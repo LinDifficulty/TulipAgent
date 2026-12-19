@@ -20,6 +20,7 @@ import { OrderCreateDialog } from "./order-create-dialog";
 import { OrderDetailDialog } from "./order-detail-dialog";
 import { OrderingView } from "./ordering-view";
 import { MerchantPanel } from "./merchant-panel";
+import { RecommendDialog } from "./recommend-dialog";
 import type { MenuCartItem } from "./menu-constants";
 import { Loader2, X } from "lucide-react";
 
@@ -41,6 +42,7 @@ export function MenuPage() {
   const [dishDialogOpen, setDishDialogOpen] = useState(false);
   const [editingDish, setEditingDish] = useState<DishData | null>(null);
   const [orderDialogOpen, setOrderDialogOpen] = useState(false);
+  const [recommendOpen, setRecommendOpen] = useState(false);
   const [detailOrderId, setDetailOrderId] = useState<number | null>(null);
   const [deletingDish, setDeletingDish] = useState<DishData | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -211,6 +213,30 @@ export function MenuPage() {
     emitDataChange("menu");
   };
 
+  /** 把「今天吃什么」推荐的菜品加入购物车（与已有购物车合并，每道 +1） */
+  const addRecommendedToCart = (dishIds: number[]) => {
+    const availableIds = new Set(
+      dishes.filter((dish) => dish.available).map((dish) => dish.id)
+    );
+    const ids = dishIds.filter((id) => availableIds.has(id));
+    if (ids.length === 0) return;
+    setCart((prev) => {
+      const next = new Map(prev);
+      for (const id of ids) {
+        const current = next.get(id) ?? 0;
+        next.set(id, Math.min(99, current + 1));
+      }
+      return next;
+    });
+  };
+
+  /** 按推荐直接下单（不清空购物车里已有的菜） */
+  const handleRecommendedOrdered = (order: MenuOrderData) => {
+    setOrders((prev) => [order, ...prev]);
+    showToast("已按推荐下单，可在「菜单记录」里查看");
+    emitDataChange("menu");
+  };
+
   if (loading) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -250,6 +276,7 @@ export function MenuPage() {
             onCheckout={() => setOrderDialogOpen(true)}
             onOpenOrder={setDetailOrderId}
             onOpenMerchant={() => setView("manage")}
+            onRecommend={() => setRecommendOpen(true)}
           />
         ) : (
           <MerchantPanel
@@ -285,6 +312,13 @@ export function MenuPage() {
         items={cartItems}
         onClose={() => setOrderDialogOpen(false)}
         onCreated={handleOrderCreated}
+      />
+
+      <RecommendDialog
+        open={recommendOpen}
+        onClose={() => setRecommendOpen(false)}
+        onAddToCart={addRecommendedToCart}
+        onOrdered={handleRecommendedOrdered}
       />
 
       <OrderDetailDialog
