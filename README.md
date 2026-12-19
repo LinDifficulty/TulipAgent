@@ -38,9 +38,13 @@
 - **SQLite** - 数据库
 
 ### 前端
-- **Next.js 14** - React 框架
+- **Next.js 16** - React 框架
 - **Tailwind CSS** - 样式
 - **Radix UI** - 组件库
+
+### 移动端
+- **Capacitor 8** - Android 原生壳（远程加载 + 应用内自更新）
+- **ArkWeb（HarmonyOS NEXT）** - 鸿蒙原生壳（Stage 模型混合壳）
 
 ## 🚀 快速开始
 
@@ -48,7 +52,7 @@
 
 确保已安装：
 - Python 3.12+
-- Node.js 18+
+- Node.js 20.9+
 - npm 或 yarn
 
 ### 2. 后端设置
@@ -134,6 +138,50 @@ curl -X POST http://localhost:8000/api/llm/test
 curl http://localhost:8000/api/llm/providers
 ```
 
+## 📱 移动端 App（Android / HarmonyOS）
+
+Web 端之外提供 Android 与 HarmonyOS NEXT 两个原生壳，均采用**远程加载**模式：App 内的 WebView / ArkWeb 直接打开公网部署的前端页面，前端改动重新部署后自动生效，无需重新打包；只有修改原生壳配置或服务器地址时才需要重新构建。
+
+### 🤖 Android（Capacitor）
+
+工程位于 `frontend/android/`，详细说明见 [docs/android-app.md](docs/android-app.md)。
+
+- **远程加载**：WebView 加载 `frontend/capacitor.config.ts` 中 `server.url` 配置的地址，服务器不可达时展示本地兜底页 `frontend/android-web/index.html`
+- **应用内自更新**：启动后自动检查一次（从后台回到前台且距上次检查超过 30 分钟时也会重新检查），请求 `GET /api/app/update`，有新版本时弹窗展示更新说明，下载 APK 后校验 SHA-256 / 包名 / versionCode 并调起系统安装器；用户头像菜单中的「检查更新」可手动触发
+- **原生能力**：硬件返回键逐级关闭弹窗 / 返回页面（无历史时退到后台）、照片与文件选择上传、文件下载
+- **发布要求**：每次发布必须使用固定 release 签名并递增 `frontend/android/version.properties` 中的 `VERSION_CODE`，否则已安装的旧版无法覆盖升级（签名文件不进仓库）
+
+```bash
+cd frontend
+npm run android:sync     # 同步 Capacitor 工程（修改 android-web / 原生插件后执行）
+npm run android:open     # 用 Android Studio 打开 frontend/android
+npm run android:build    # 命令行构建 debug APK
+
+# 构建签名 release APK（在 frontend/android 目录执行）
+./gradlew assembleRelease --no-daemon
+
+# 发布到更新通道（在仓库根目录执行，详见 docs/android-app.md）
+bash scripts/publish_apk.sh frontend/android/app/build/outputs/apk/release/app-release.apk \
+  --changelog "更新说明"
+```
+
+`.github/workflows/android-build.yml` 支持在 GitHub Actions 上云端构建签名 release APK（`workflow_dispatch`，需在仓库 Secrets 配置签名信息）。
+
+### 🔷 HarmonyOS NEXT（ArkWeb 混合壳）
+
+工程位于 `harmony/`（Stage 模型，bundle `com.tulipagent.app`），详细说明见 [docs/harmony-app.md](docs/harmony-app.md)。
+
+- **ArkWeb 混合壳**：加载与 Android 端相同的公网前端地址，已开启 `domStorageAccess`，网页 `localStorage` 中的登录态可持久化
+- **原生能力**：图片走系统相册选择器、其他文件走系统文件选择器（最多 6 个）；下载交给系统浏览器；返回键优先回退 WebView 历史（无历史则退到后台）；主文档加载失败时显示「无法连接服务器 + 重试」遮罩
+- **构建**：用 DevEco Studio 打开 `harmony/` 构建并配置自动签名，或命令行执行 `bash scripts/build_hap.sh release` 生成未签名 HAP（输出到 `dist/TulipAgent-<版本>-release-unsigned.hap`）
+
+```bash
+cd frontend && npm run harmony:assets   # 从 src/app/icon.png 重新生成 HAP 图标
+bash scripts/build_hap.sh release       # 构建未签名 HAP（需本机安装 DevEco Studio）
+```
+
+> 当前两端均为远程加载模式，暂不支持离线冷启动、本地日程提醒与推送；HarmonyOS 端暂不支持应用内自更新（壳更新需重新签名安装）。
+
 ## 📁 项目结构
 
 ```
@@ -157,7 +205,12 @@ TulipAgent/
 │   │   ├── components/     # 组件
 │   │   ├── hooks/          # Hooks
 │   │   └── lib/            # 工具函数
+│   ├── android/            # Android 工程（Capacitor，见 docs/android-app.md）
+│   ├── android-web/        # Android 服务器不可达时的离线兜底页
 │   └── package.json
+├── harmony/                # HarmonyOS NEXT 工程（ArkWeb 壳，见 docs/harmony-app.md）
+├── scripts/                # 发布脚本（publish_apk.sh / build_hap.sh）
+├── docs/                   # 部署与客户端文档（android-app.md / harmony-app.md / docker-deployment.md）
 ├── data/                   # 数据存储
 ├── .env                    # 环境变量
 ├── pyproject.toml          # Python 配置
@@ -221,6 +274,9 @@ npm run lint
 - `GET /api/llm/providers` - 获取可用提供商列表
 - `POST /api/llm/test` - 测试 LLM 连接
 - `POST /api/llm/reset` - 重置 LLM 配置
+
+#### 应用更新
+- `GET /api/app/update` - 检查 App 是否有新版本（Android 应用内自更新使用，无需登录）
 
 ## 🎯 使用示例
 
