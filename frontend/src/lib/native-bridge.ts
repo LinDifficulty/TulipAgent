@@ -64,6 +64,11 @@ interface HarmonyTulipNative {
   startBackgroundSync(): void;
   stopBackgroundSync(): void;
   consumePendingLink(): string;
+  /** 电话模式原生流式录音（新版 HAP 提供；全部为同步方法） */
+  startVoiceStream?(): string;
+  getVoiceStreamStatus?(): string;
+  pullVoiceChunk?(): string;
+  stopVoiceStream?(): string;
 }
 
 function getHarmonyBridge(): HarmonyTulipNative | null {
@@ -295,12 +300,91 @@ export interface NativeVoiceStreamHandle {
   stop(): Promise<Uint8Array>;
 }
 
+const HARMONY_VOICE_START_TIMEOUT_MS = 60000;
+const HARMONY_VOICE_POLL_MS = 100;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function harmonyVoiceStartError(status: string): Error {
+  if (status === "permission_denied") {
+    return new Error("没有麦克风权限，请在系统设置中允许使用麦克风");
+  }
+  if (status.startsWith("error:")) {
+    const message = status.slice("error:".length);
+    return new Error(message || "无法开始录音");
+  }
+  return new Error("无法开始录音");
+}
+
 /**
- * Android 原生流式录音（电话模式）：AudioRecord 持续采集，
+ * HarmonyOS 原生流式录音（电话模式）：明文 HTTP 页面没有 getUserMedia，
+ * 由 HAP 的 AudioCapturer 采集 16kHz 单声道 PCM16，前端轮询拉取增量。
+ */
+async function startHarmonyVoiceStream(
+  bridge: HarmonyTulipNative
+): Promise<NativeVoiceStreamHandle> {
+  if (typeof bridge.startVoiceStream !== "function") {
+    throw new Error("当前 App 版本不支持电话模式，请更新到最新版本");
+  }
+  let status = bridge.startVoiceStream() || "";
+  const deadline = Date.now() + HARMONY_VOICE_START_TIMEOUT_MS;
+  while (status !== "capturing") {
+    if (
+      status === "permission_denied" ||
+      status.startsWith("error:") ||
+      (status !== "starting" && status !== "requesting_permission" && status !== "idle")
+    ) {
+      try {
+        bridge.stopVoiceStream?.();
+      } catch {
+        // 忽略
+      }
+      throw harmonyVoiceStartError(status);
+    }
+    if (Date.now() > deadline) {
+      try {
+        bridge.stopVoiceStream?.();
+      } catch {
+        // 忽略
+      }
+      throw new Error("录音启动超时，请重试");
+    }
+    await delay(HARMONY_VOICE_POLL_MS);
+    status = bridge.getVoiceStreamStatus?.() || "";
+  }
+  let finished = false;
+  return {
+    async pull(): Promise<Uint8Array> {
+      if (finished) return new Uint8Array(0);
+      const base64 = bridge.pullVoiceChunk?.() || "";
+      return base64 ? base64ToBytes(base64) : new Uint8Array(0);
+    },
+    async stop(): Promise<Uint8Array> {
+      if (finished) return new Uint8Array(0);
+      finished = true;
+      try {
+        const base64 = bridge.stopVoiceStream?.() || "";
+        return base64 ? base64ToBytes(base64) : new Uint8Array(0);
+      } catch {
+        return new Uint8Array(0);
+      }
+    },
+  };
+}
+
+/**
+ * 原生流式录音（电话模式）：Android 用 AudioRecord（LocalNotify 插件），
+ * HarmonyOS 用 AudioCapturer（window.TulipNative），连续采集 16kHz 单声道 PCM16，
  * 前端轮询 pull() 取回增量 PCM 做本地断句（VAD）。
- * 非 Android 原生环境返回 null。
+ * 非 Android / HarmonyOS 原生环境返回 null。
  */
 export async function startNativeVoiceStream(): Promise<NativeVoiceStreamHandle | null> {
+  const harmony = getHarmonyBridge();
+  if (harmony && typeof harmony.startVoiceStream === "function") {
+    return startHarmonyVoiceStream(harmony);
+  }
   const plugin = await getAndroidPlugin();
   if (!plugin) return null;
   if (typeof plugin.startVoiceStream !== "function") {

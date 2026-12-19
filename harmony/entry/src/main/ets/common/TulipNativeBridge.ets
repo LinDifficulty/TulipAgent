@@ -1,7 +1,9 @@
-import { common } from '@kit.AbilityKit';
+import { abilityAccessCtrl, common, Permissions, PermissionRequestResult } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { notificationManager } from '@kit.NotificationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { VoiceCapture } from './VoiceCapture';
 import {
   bumpLastNotifiedId,
   getNativePref,
@@ -26,6 +28,9 @@ export class TulipNativeBridge {
   private context: common.UIAbilityContext | null = null;
   private snapshot: string = '';
   private snapshotLoaded: boolean = false;
+  private voiceCapture: VoiceCapture = new VoiceCapture();
+  private micPermissionState: string = 'unknown';
+  private voiceSession: number = 0;
 
   setContext(context: common.UIAbilityContext): void {
     this.context = context;
@@ -125,5 +130,121 @@ export class TulipNativeBridge {
     }
     AppStorage.setOrCreate('pendingLink', '');
     return link;
+  }
+
+  // ===== 电话模式：原生流式录音（明文 HTTP 页面没有 getUserMedia，对应 Android 的 VoiceCapture） =====
+
+  /** 启动 16kHz 单声道 PCM 采集；未授权时先弹系统授权框，返回初始状态 */
+  startVoiceStream(): string {
+    if (this.context === null) {
+      return 'error:当前环境不支持录音';
+    }
+    if (this.voiceCapture.isCapturing()) {
+      return 'capturing';
+    }
+    if (this.voiceCapture.getState() === 'starting') {
+      return 'starting';
+    }
+    const session = ++this.voiceSession;
+    const atManager = abilityAccessCtrl.createAtManager();
+    if (this.hasMicrophonePermission(atManager)) {
+      this.micPermissionState = 'granted';
+      this.startVoiceCaptureInternal();
+      return 'starting';
+    }
+    this.requestMicrophonePermission(atManager, session);
+    return 'requesting_permission';
+  }
+
+  /** 当前录音状态：idle / starting / capturing / requesting_permission / permission_denied / error:... */
+  getVoiceStreamStatus(): string {
+    if (this.micPermissionState === 'denied') {
+      return 'permission_denied';
+    }
+    if (this.micPermissionState === 'requesting' && this.voiceCapture.getState() === 'idle') {
+      return 'requesting_permission';
+    }
+    const state = this.voiceCapture.getState();
+    if (state === 'error') {
+      return 'error:' + this.voiceCapture.getErrorMessage();
+    }
+    return state;
+  }
+
+  /** 拉取自上次调用以来采集到的 PCM（base64），没有数据返回空字符串 */
+  pullVoiceChunk(): string {
+    const pcm = this.voiceCapture.drain();
+    if (pcm.length === 0) {
+      return '';
+    }
+    return new util.Base64Helper().encodeToStringSync(pcm);
+  }
+
+  /** 停止采集并返回剩余 PCM（base64） */
+  stopVoiceStream(): string {
+    this.voiceSession += 1;
+    this.micPermissionState = 'unknown';
+    const pcm = this.voiceCapture.stop();
+    if (pcm.length === 0) {
+      return '';
+    }
+    return new util.Base64Helper().encodeToStringSync(pcm);
+  }
+
+  private hasMicrophonePermission(atManager: abilityAccessCtrl.AtManager): boolean {
+    if (this.context === null) {
+      return false;
+    }
+    try {
+      const tokenId: number = this.context.applicationInfo.accessTokenId;
+      return atManager.checkAccessTokenSync(tokenId, 'ohos.permission.MICROPHONE')
+        === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'Check microphone permission failed: %{public}s', JSON.stringify(error));
+      return false;
+    }
+  }
+
+  private requestMicrophonePermission(atManager: abilityAccessCtrl.AtManager, session: number): void {
+    if (this.context === null) {
+      return;
+    }
+    const context = this.context;
+    this.micPermissionState = 'requesting';
+    const permissions: Array<Permissions> = ['ohos.permission.MICROPHONE'];
+    atManager.requestPermissionsFromUser(context, permissions)
+      .then((result: PermissionRequestResult) => {
+        if (session !== this.voiceSession) {
+          return;
+        }
+        if (result.authResults.length > 0 && result.authResults[0] === 0) {
+          this.micPermissionState = 'granted';
+          this.startVoiceCaptureInternal();
+        } else {
+          this.micPermissionState = 'denied';
+        }
+      })
+      .catch((err: BusinessError) => {
+        if (session !== this.voiceSession) {
+          return;
+        }
+        hilog.warn(DOMAIN, TAG, 'Request microphone permission failed: %{public}s', JSON.stringify(err));
+        if (this.hasMicrophonePermission(atManager)) {
+          this.micPermissionState = 'granted';
+          this.startVoiceCaptureInternal();
+        } else {
+          this.micPermissionState = 'denied';
+        }
+      });
+  }
+
+  private startVoiceCaptureInternal(): void {
+    if (this.voiceCapture.isCapturing() || this.voiceCapture.getState() === 'starting') {
+      return;
+    }
+    this.voiceCapture.start().catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'Start voice capture failed: %{public}s', JSON.stringify(err));
+    });
   }
 }

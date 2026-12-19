@@ -5,6 +5,7 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { TulipNativeBridge } from '../common/TulipNativeBridge';
+import { readPrefString, writePrefString } from '../common/NotificationSync';
 
 // 与 Android 端保持一致的站点地址；切换到 HTTPS 域名后同步修改这里
 const APP_URL: string = 'http://47.93.205.87/';
@@ -22,7 +23,41 @@ struct Index {
   @State isLoading: boolean = true;
 
   aboutToAppear(): void {
-    this.nativeBridge.setContext(this.getAbilityContext());
+    const context = this.getAbilityContext();
+    this.nativeBridge.setContext(context);
+    this.requestMicrophonePermissionOnLaunch(context);
+  }
+
+  /**
+   * App 启动后主动向系统申请麦克风权限（电话模式实时语音需要）。
+   * 每次安装只自动弹窗一次；若用户拒绝，之后进入电话模式时仍会再次申请。
+   */
+  private async requestMicrophonePermissionOnLaunch(context: common.UIAbilityContext): Promise<void> {
+    try {
+      const atManager = abilityAccessCtrl.createAtManager();
+      const tokenId: number = context.applicationInfo.accessTokenId;
+      if (atManager.checkAccessTokenSync(tokenId, 'ohos.permission.MICROPHONE')
+        === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+        return;
+      }
+      const asked: string = await readPrefString(context, 'mic_permission_asked', '');
+      if (asked.length > 0) {
+        return;
+      }
+      const permissions: Array<Permissions> = ['ohos.permission.MICROPHONE'];
+      const result: PermissionRequestResult = await atManager.requestPermissionsFromUser(context, permissions);
+      hilog.info(DOMAIN, TAG, 'Microphone permission results: %{public}s', JSON.stringify(result.authResults));
+      await writePrefString(context, 'mic_permission_asked', '1');
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'Request microphone permission failed: %{public}s', JSON.stringify(error));
+    }
+  }
+
+  // ArkWeb 返回的资源类型是 ProtectedResourceType 枚举值（TYPE_AUDIO_CAPTURE），
+  // 同时兼容小写写法，避免不同版本返回值差异导致一律拒绝
+  private isAudioCaptureResource(resource: string): boolean {
+    return resource === 'TYPE_AUDIO_CAPTURE' || resource === 'audioCapture';
   }
 
   onPendingLinkChanged(): void {
@@ -52,16 +87,31 @@ struct Index {
       return;
     }
     const resources: Array<string> = event.request.getAccessibleResource();
-    if (resources.indexOf('audioCapture') < 0) {
+    const audioResources: Array<string> = resources.filter((resource: string) =>
+      this.isAudioCaptureResource(resource)
+    );
+    if (audioResources.length === 0) {
       event.request.deny();
       return;
     }
+    const context = this.getAbilityContext();
     const atManager = abilityAccessCtrl.createAtManager();
+    try {
+      const tokenId: number = context.applicationInfo.accessTokenId;
+      if (atManager.checkAccessTokenSync(tokenId, 'ohos.permission.MICROPHONE')
+        === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+        event.request.grant(audioResources);
+        return;
+      }
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'Check microphone permission failed: %{public}s', JSON.stringify(error));
+    }
     const permissions: Array<Permissions> = ['ohos.permission.MICROPHONE'];
-    atManager.requestPermissionsFromUser(this.getAbilityContext(), permissions)
+    atManager.requestPermissionsFromUser(context, permissions)
       .then((result: PermissionRequestResult) => {
         if (result.authResults.length > 0 && result.authResults[0] === 0) {
-          event.request.grant(resources);
+          event.request.grant(audioResources);
         } else {
           event.request.deny();
         }
@@ -178,7 +228,11 @@ struct Index {
             'getOfflineSnapshot',
             'startBackgroundSync',
             'stopBackgroundSync',
-            'consumePendingLink'
+            'consumePendingLink',
+            'startVoiceStream',
+            'getVoiceStreamStatus',
+            'pullVoiceChunk',
+            'stopVoiceStream'
           ],
           controller: this.controller
         })

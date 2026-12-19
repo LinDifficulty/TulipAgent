@@ -37,8 +37,8 @@ harmony/
 | 本地通知 | 网页前台发现新通知时调用 `TulipNative.showNotification` 立即弹系统通知；点击通知通过 Want 参数 `link` 打开 App 并跳转到对应模块 |
 | 后台轮询 | `WorkSchedulerExtensionAbility`（约每 30 分钟）拉取 `/api/notifications/?unread_only=true` 并弹系统通知，同时刷新 `/api/offline/snapshot` 离线快照 |
 | 离线快照 | 登录后由网关注入 token，定时把只读快照写入 `preferences`（`tulip_native`），断网时仍可读取缓存 |
-| 语音通话（电话模式） | `onPermissionRequest` 处理 ArkWeb 的 `audioCapture` 请求，向系统申请 `ohos.permission.MICROPHONE` 后授权给网页（需 HTTPS 或设备允许的录音环境），网页用 Web Audio 实时采集并本地断句 |
-| 权限 | `ohos.permission.INTERNET`、`ohos.permission.MICROPHONE`（电话模式语音通话）、`ohos.permission.KEEP_BACKGROUND_RUNNING`（后台轮询） |
+| 语音通话（电话模式） | App 启动时主动申请 `ohos.permission.MICROPHONE`；`onPermissionRequest` 处理 ArkWeb 的 `TYPE_AUDIO_CAPTURE` 请求并授权给网页。明文 HTTP 页面没有 `getUserMedia`，改由 `VoiceCapture.ets`（AudioCapturer）原生采集 16kHz 单声道 PCM，通过 `window.TulipNative.startVoiceStream / getVoiceStreamStatus / pullVoiceChunk / stopVoiceStream` 供前端轮询并本地断句（与 Android 端一致） |
+| 权限 | `ohos.permission.INTERNET`、`ohos.permission.GET_NETWORK_INFO`（使 ArkWeb 的 `navigator.onLine` 正常，避免一直显示离线）、`ohos.permission.MICROPHONE`（电话模式语音通话）、`ohos.permission.KEEP_BACKGROUND_RUNNING`（后台轮询） |
 
 > 离线与推送说明：远程加载模式下 App 依赖网络才能打开网页；离线查看仅限已缓存的只读快照，
 > 所有写操作与共享功能仍需在线。HarmonyOS NEXT 没有应用内自更新能力，App 壳更新需要重新签名安装。
@@ -91,5 +91,5 @@ bash scripts/build_hap.sh release   # 或 debug
 - 远程加载模式**不能离线冷启动**；离线需要把静态前端资源打进 HAP 的 `rawfile`，再用 `resource://rawfile` 加载（同时需要显式配置后端 API 地址）。
 - 已实现 WorkScheduler 后台轮询 + `notificationManager` 系统通知 + 离线快照缓存；尚未接入华为 Push Kit 远程推送（需要 AGC 应用与签名配置）。
 - 应用内自更新不可用（HarmonyOS NEXT 不允许应用自行安装 HAP，壳更新需要重新签名安装；后续可只热更新 Web 静态包）。
-- 电话模式的实时语音采集依赖 ArkWeb 的 `getUserMedia`；若当前明文 HTTP 站点不被视为安全上下文，电话模式在鸿蒙端可能不可用（会有中文错误提示），TTS 播报不受影响。
+- 电话模式的实时语音采集：明文 HTTP 站点在 ArkWeb 中不是安全上下文（没有 `navigator.mediaDevices`），由 HAP 原生 `AudioCapturer` 采集 16kHz 单声道 PCM（`common/VoiceCapture.ets`）兜底；TTS 播报走网页 WebSocket + Web Audio，不受影响。
 - 下载的文件由系统浏览器保存，不在 App 内展示下载进度。

@@ -162,7 +162,8 @@ npm run android:build    # 命令行构建 debug APK
   `startVoiceStream` / `pullVoiceChunk`（约每 80ms 取一次增量）/ `stopVoiceStream` 拉取 PCM，
   在本地断句（VAD）后把每段语音封装成 WAV 上传到 `/api/voice/transcribe`。
   旧的一次性接口 `startVoiceCapture` / `stopVoiceCapture` 仍保留；TTS 播报走网页 `Audio`，不受影响。
-- **新权限**：`POST_NOTIFICATIONS`（Android 13+ 运行时申请，首次打开通知中心时弹窗）、
+- **新权限**：`POST_NOTIFICATIONS`（Android 13+ 运行时权限，安装后首次启动由前端
+  `NativePermissionGate` 自动申请一次；被拒绝后打开通知中心点击铃铛可再次申请）、
   `RECEIVE_BOOT_COMPLETED`、`RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`。
 - 升级到 1.2 需重新构建并发布 APK（`VERSION_CODE` 已递增到 3）。
 
