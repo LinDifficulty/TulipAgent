@@ -1,0 +1,2 @@
+# Define project specific obfuscation rules here.
+# You can include the obfuscation configuration files in the current module to use the same obfuscation rules.

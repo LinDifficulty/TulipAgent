@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "android:assets": "node scripts/generate-android-assets.mjs",
+    "harmony:assets": "node scripts/generate-harmony-assets.mjs",
     "android:sync": "cap sync android",
     "android:open": "cap open android",
     "android:build": "cap sync android && cd android && .\\gradlew.bat assembleDebug"

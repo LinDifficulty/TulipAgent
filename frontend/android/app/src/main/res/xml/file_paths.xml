@@ -2,4 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
+    <!-- 应用内自更新下载的 APK（AppUpdaterPlugin 写入 cacheDir/updates/） -->
+    <cache-path name="update_apk" path="updates/" />
 </paths>

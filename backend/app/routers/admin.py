@@ -2,12 +2,13 @@
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
 from ..models.account import Account
 from ..models.group import UserGroup
+from ..models.workbench_preference import WorkbenchPreference
 from ..auth import require_admin
 
 router = APIRouter(prefix="/api/admin", tags=["管理后台"])
@@ -200,6 +201,13 @@ async def delete_account(
     if account.id == admin.id:
         raise HTTPException(status_code=400, detail="不能删除自己的账号")
 
+    # 同步清理该账号的工作台偏好：SQLite 未开启外键级联，
+    # 且账号 ID 可能被复用，残留配置会被新账号继承
+    await db.execute(
+        delete(WorkbenchPreference).where(
+            WorkbenchPreference.account_id == account_id
+        )
+    )
     await db.delete(account)
     await db.commit()
     return {"message": "账号已删除"}

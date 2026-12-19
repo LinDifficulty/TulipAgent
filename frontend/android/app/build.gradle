@@ -1,5 +1,31 @@
 apply plugin: 'com.android.application'
 
+// 发布签名：优先读环境变量（CI），其次读 frontend/android/keystore.properties（本机，不提交）
+// 两者都没有时 release 构建不签名（产出 app-release-unsigned.apk），不影响 debug 开发。
+def envOr = { String name, String fallback ->
+    def value = System.getenv(name)
+    return (value != null && !value.trim().isEmpty()) ? value.trim() : fallback
+}
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+def releaseStoreFile = envOr("KEYSTORE_FILE", keystoreProperties.getProperty("storeFile"))
+def releaseStorePassword = envOr("KEYSTORE_PASSWORD", keystoreProperties.getProperty("storePassword"))
+def releaseKeyAlias = envOr("KEY_ALIAS", keystoreProperties.getProperty("keyAlias"))
+def releaseKeyPassword = envOr("KEY_PASSWORD", keystoreProperties.getProperty("keyPassword"))
+def releaseKeystoreAvailable = releaseStoreFile != null && rootProject.file(releaseStoreFile).exists()
+
+// 版本号：环境变量优先（CI 发布时覆盖），其次读 frontend/android/version.properties
+def versionProps = new Properties()
+def versionPropsFile = rootProject.file("version.properties")
+if (versionPropsFile.exists()) {
+    versionPropsFile.withInputStream { versionProps.load(it) }
+}
+def appVersionCode = envOr("VERSION_CODE", versionProps.getProperty("VERSION_CODE", "1")).toInteger()
+def appVersionName = envOr("VERSION_NAME", versionProps.getProperty("VERSION_NAME", "1.0"))
+
 android {
     namespace = "com.tulipagent.app"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -7,8 +33,8 @@ android {
         applicationId "com.tulipagent.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode appVersionCode
+        versionName appVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -16,10 +42,23 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            if (releaseKeystoreAvailable) {
+                storeFile rootProject.file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (releaseKeystoreAvailable) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

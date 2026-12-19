@@ -132,44 +132,53 @@ export function getDefaultModulePreferences(): ModulePreference[] {
   return WORK_MODULES.map(({ key }) => ({ key, visible: true }));
 }
 
-/** 读取指定账号的模块偏好；新上线模块自动追加为显示 */
-export function loadModulePreferences(
+/** 校验并补全模块偏好：丢弃非法/重复项，保留原顺序，新上线模块自动追加为显示 */
+export function normalizeModulePreferences(parsed: unknown): ModulePreference[] {
+  if (!Array.isArray(parsed)) return getDefaultModulePreferences();
+
+  const seen = new Set<WorkModuleKey>();
+  const result: ModulePreference[] = [];
+  for (const item of parsed) {
+    const key = (item as { key?: unknown })?.key;
+    if (
+      typeof key !== "string" ||
+      !Object.prototype.hasOwnProperty.call(MODULE_BY_KEY, key)
+    ) {
+      continue;
+    }
+    const moduleKey = key as WorkModuleKey;
+    if (seen.has(moduleKey)) continue;
+    seen.add(moduleKey);
+    result.push({
+      key: moduleKey,
+      visible: (item as { visible?: unknown }).visible !== false,
+    });
+  }
+
+  // 兼容后续新增的模块：未保存过的模块追加到末尾并默认显示
+  for (const { key } of WORK_MODULES) {
+    if (!seen.has(key)) result.push({ key, visible: true });
+  }
+  return result;
+}
+
+/** 读取指定账号的本地缓存偏好；服务端渲染、无缓存或数据损坏时返回 null */
+export function loadCachedModulePreferences(
   accountId: number | string
-): ModulePreference[] {
-  if (typeof window === "undefined") return getDefaultModulePreferences();
+): ModulePreference[] | null {
+  if (typeof window === "undefined") return null;
 
   try {
     const raw = localStorage.getItem(storageKey(accountId));
-    if (!raw) return getDefaultModulePreferences();
-
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return getDefaultModulePreferences();
-
-    const seen = new Set<WorkModuleKey>();
-    const result: ModulePreference[] = [];
-    for (const item of parsed) {
-      const key = (item as { key?: unknown })?.key;
-      if (typeof key !== "string" || !(key in MODULE_BY_KEY)) continue;
-      const moduleKey = key as WorkModuleKey;
-      if (seen.has(moduleKey)) continue;
-      seen.add(moduleKey);
-      result.push({
-        key: moduleKey,
-        visible: (item as { visible?: unknown }).visible !== false,
-      });
-    }
-
-    // 兼容后续新增的模块：未保存过的模块追加到末尾并默认显示
-    for (const { key } of WORK_MODULES) {
-      if (!seen.has(key)) result.push({ key, visible: true });
-    }
-    return result;
+    if (!raw) return null;
+    return normalizeModulePreferences(JSON.parse(raw));
   } catch {
-    return getDefaultModulePreferences();
+    return null;
   }
 }
 
-export function saveModulePreferences(
+/** 写入指定账号的本地缓存偏好（仅作缓存/迁移源，数据库才是权威来源） */
+export function saveCachedModulePreferences(
   accountId: number | string,
   preferences: ModulePreference[]
 ): void {
@@ -178,5 +187,15 @@ export function saveModulePreferences(
     localStorage.setItem(storageKey(accountId), JSON.stringify(preferences));
   } catch {
     // localStorage 不可用（隐私模式/容量已满）时静默失败，不影响页面使用
+  }
+}
+
+/** 清除指定账号的本地缓存（账号被删除后调用，避免被复用 ID 的新账号迁移继承） */
+export function clearCachedModulePreferences(accountId: number | string): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(storageKey(accountId));
+  } catch {
+    // localStorage 不可用时忽略
   }
 }

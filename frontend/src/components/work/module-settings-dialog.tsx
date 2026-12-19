@@ -25,7 +25,8 @@ interface ModuleSettingsDialogProps {
   /** 当前账号已保存的模块偏好 */
   preferences: ModulePreference[];
   onClose: () => void;
-  onSave: (preferences: ModulePreference[]) => void;
+  /** 保存到服务端；返回是否成功（失败时保留草稿供重试） */
+  onSave: (preferences: ModulePreference[]) => Promise<boolean>;
 }
 
 /** 列表行间距（space-y-2） */
@@ -112,6 +113,7 @@ export function ModuleSettingsDialog({
 }: ModuleSettingsDialogProps) {
   const [draft, setDraft] = useState<ModulePreference[]>(preferences);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const [saving, setSaving] = useState(false);
   const dragRef = useRef<DragState | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef(new Map<WorkModuleKey, HTMLDivElement>());
@@ -119,15 +121,25 @@ export function ModuleSettingsDialog({
   const prevTopsRef = useRef<Map<WorkModuleKey, number> | null>(null);
   const [flipTick, setFlipTick] = useState(0);
 
-  // 每次打开时从已保存的偏好初始化草稿，并把隐藏模块排到末尾
+  // 保存最新的偏好到 ref：只在打开弹窗时读取，避免打开期间后台同步重置草稿
+  const preferencesRef = useRef(preferences);
+  useEffect(() => {
+    preferencesRef.current = preferences;
+  }, [preferences]);
+
+  // 每次打开时从已保存的偏好初始化草稿，并把隐藏模块排到末尾；
+  // 弹窗打开期间偏好 prop 变化（例如后台同步返回）不重置草稿，避免丢失正在编辑的内容
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (open) {
       dragRef.current = null;
       setDrag(null);
-      setDraft(sortByVisibility(preferences.map((item) => ({ ...item }))));
+      setSaving(false);
+      setDraft(
+        sortByVisibility(preferencesRef.current.map((item) => ({ ...item })))
+      );
     }
-  }, [open, preferences]);
+  }, [open]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
   // FLIP：重排后让每一行从原来的位置滑动到新位置
@@ -167,8 +179,8 @@ export function ModuleSettingsDialog({
   };
 
   const toggleVisible = (key: WorkModuleKey) => {
-    // 拖动进行中不改动顺序，避免冻结的下标失效
-    if (dragRef.current) return;
+    // 保存中或拖动进行中不改动顺序，避免提交的内容与界面不一致/冻结的下标失效
+    if (saving || dragRef.current) return;
     requestFlip();
     setDraft((prev) =>
       sortByVisibility(
@@ -180,7 +192,7 @@ export function ModuleSettingsDialog({
   };
 
   const moveByKeyboard = (index: number, direction: -1 | 1) => {
-    if (dragRef.current) return;
+    if (saving || dragRef.current) return;
     const item = draft[index];
     if (!item) return;
     const target = index + direction;
@@ -206,8 +218,8 @@ export function ModuleSettingsDialog({
     item: ModulePreference,
     index: number
   ) => {
-    // 只响应主指针/主键（忽略右键和多余的手指），且同一时间只允许一个拖动
-    if (!event.isPrimary || event.button !== 0 || dragRef.current) return;
+    // 只响应主指针/主键（忽略右键和多余的手指），保存中不启动拖动，且同一时间只允许一个拖动
+    if (saving || !event.isPrimary || event.button !== 0 || dragRef.current) return;
     const listEl = listRef.current;
     const rowEl = rowRefs.current.get(item.key);
     if (!listEl || !rowEl) return;
@@ -351,9 +363,16 @@ export function ModuleSettingsDialog({
     finishDrag(false);
   };
 
-  const handleSave = () => {
-    onSave(draft);
-    onClose();
+  const handleSave = async () => {
+    // 拖动进行中不提交：新顺序要等松手后才写入 draft
+    if (saving || dragRef.current) return;
+    setSaving(true);
+    try {
+      const ok = await onSave(draft);
+      if (ok) onClose();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const dialog = (
@@ -361,7 +380,9 @@ export function ModuleSettingsDialog({
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-black/40 backdrop-blur-sm animate-fade-in"
-        onClick={onClose}
+        onClick={() => {
+          if (!saving) onClose();
+        }}
       />
 
       {/* Dialog card */}
@@ -383,9 +404,10 @@ export function ModuleSettingsDialog({
           </div>
           <button
             onClick={onClose}
+            disabled={saving}
             aria-label="关闭"
             title="关闭"
-            className="h-8 w-8 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+            className="h-8 w-8 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:pointer-events-none disabled:opacity-50"
           >
             <X className="h-4 w-4" />
           </button>
@@ -502,8 +524,9 @@ export function ModuleSettingsDialog({
             type="button"
             variant="ghost"
             size="sm"
+            disabled={saving}
             onClick={() => {
-              if (dragRef.current) return;
+              if (saving || dragRef.current) return;
               requestFlip();
               setDraft(getDefaultModulePreferences());
             }}
@@ -512,11 +535,20 @@ export function ModuleSettingsDialog({
             恢复默认
           </Button>
           <div className="flex gap-2">
-            <Button type="button" variant="ghost" onClick={onClose}>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={saving}
+              onClick={onClose}
+            >
               取消
             </Button>
-            <Button type="button" onClick={handleSave}>
-              保存
+            <Button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSave()}
+            >
+              {saving ? "保存中…" : "保存"}
             </Button>
           </div>
         </div>

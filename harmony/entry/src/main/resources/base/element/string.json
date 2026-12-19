@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "TulipAgent 主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "TulipAgent"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "TulipAgent"
+    }
+  ]
+}

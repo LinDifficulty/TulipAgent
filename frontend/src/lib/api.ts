@@ -1763,3 +1763,78 @@ export async function generateMenuShoppingList(
   }
   return response.json();
 }
+
+/** 应用自更新信息（GET /api/app/update） */
+export interface AppUpdateInfo {
+  has_update: boolean;
+  version_code: number;
+  version_name: string;
+  apk_url: string | null;
+  sha256: string | null;
+  size: number | null;
+  changelog: string[];
+  force: boolean;
+}
+
+/** 检查是否发布了新的 Android 安装包（无需登录） */
+export async function checkAppUpdate(
+  versionCode: number,
+  platform = "android"
+): Promise<AppUpdateInfo> {
+  const response = await fetch(
+    `${API_BASE}/api/app/update?platform=${encodeURIComponent(
+      platform
+    )}&version_code=${versionCode}`,
+    { cache: "no-store" }
+  );
+  if (!response.ok) {
+    throw new Error("检查更新失败");
+  }
+  return response.json();
+}
+
+/** 工作台模块偏好（顺序 + 显隐），持久化在数据库中 */
+export interface WorkbenchModulePreference {
+  key: string;
+  visible: boolean;
+}
+
+/** 读取当前账号的工作台模块偏好；从未保存过时返回 null（区别于已保存的空数组） */
+export async function getWorkbenchPreferences(): Promise<
+  WorkbenchModulePreference[] | null
+> {
+  const response = await authFetch(`${API_BASE}/api/workbench/preferences`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "加载工作台设置失败"));
+  }
+  const data: unknown = await response.json().catch(() => null);
+  if (!data || typeof data !== "object" || !("modules" in data)) {
+    throw new Error("加载工作台设置失败");
+  }
+  const modules = (data as { modules?: unknown }).modules;
+  if (modules === null) return null;
+  if (!Array.isArray(modules)) {
+    throw new Error("加载工作台设置失败");
+  }
+  return modules as WorkbenchModulePreference[];
+}
+
+/** 保存当前账号的工作台模块偏好（整组覆盖），返回后端保存后的顺序 */
+export async function saveWorkbenchPreferences(
+  modules: WorkbenchModulePreference[]
+): Promise<WorkbenchModulePreference[]> {
+  const response = await authFetch(`${API_BASE}/api/workbench/preferences`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify({ modules }),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(extractErrorDetail(err, "保存工作台设置失败"));
+  }
+  const data = await response.json().catch(() => null);
+  return Array.isArray(data?.modules) ? data.modules : [];
+}

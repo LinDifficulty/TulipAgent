@@ -3,6 +3,7 @@ import { Noto_Sans_SC } from "next/font/google";
 import { AuthProvider } from "@/contexts/auth-context";
 import { Toaster } from "@/components/ui/toaster";
 import { BackBridge } from "@/components/system/back-bridge";
+import { AppUpdateGate } from "@/components/system/app-update-gate";
 import "highlight.js/styles/github.css";
 import "./globals.css";
 
@@ -42,6 +43,7 @@ export default function RootLayout({
       >
         <AuthProvider>{children}</AuthProvider>
         <BackBridge />
+        <AppUpdateGate />
         <Toaster />
       </body>
     </html>

@@ -17,6 +17,7 @@ import {
 import { AccountDialog } from "@/components/admin/account-dialog";
 import { GroupDialog } from "@/components/admin/group-dialog";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { clearCachedModulePreferences } from "@/components/work/work-modules";
 import {
   ArrowLeft,
   Shield,
@@ -146,6 +147,8 @@ function AccountsTab() {
     setConfirmDeleteAccountId(null);
     try {
       await adminDeleteAccount(id);
+      // 同步清理本机缓存的工作台偏好，避免账号 ID 被复用时迁移给新账号
+      clearCachedModulePreferences(id);
       loadData();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : "删除失败");

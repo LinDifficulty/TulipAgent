@@ -56,6 +56,9 @@ captures/
 # Uncomment the following lines if you do not want to check your keystore files in.
 #*.jks
 #*.keystore
+# Release signing (TulipAgent 自更新必须使用固定签名，密钥绝不入库)
+keystore/
+keystore.properties
 
 # External native build folder generated in Android Studio 2.2 and later
 .externalNativeBuild

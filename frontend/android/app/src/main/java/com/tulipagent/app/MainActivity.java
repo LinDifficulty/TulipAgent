@@ -18,6 +18,8 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // 本地 Capacitor 插件必须在 super.onCreate 之前注册
+        registerPlugin(AppUpdaterPlugin.class);
         super.onCreate(savedInstanceState);
 
         setupDownloadListener();

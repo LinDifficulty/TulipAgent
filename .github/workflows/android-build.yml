@@ -2,7 +2,17 @@ name: Build Android APK
 
 on:
   # 手动触发：仓库 Actions 页面 → Build Android APK → Run workflow
+  # 发布正式版前记得先递增 frontend/android/version.properties 里的 VERSION_CODE
   workflow_dispatch:
+    inputs:
+      version_code:
+        description: "versionCode（留空则使用 version.properties）"
+        required: false
+        type: string
+      version_name:
+        description: "versionName（留空则使用 version.properties）"
+        required: false
+        type: string
 
 jobs:
   build:
@@ -37,15 +47,59 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync android
 
-      - name: Build debug APK
+      # 自更新必须使用固定签名：把 release keystore 的 base64 和口令存到仓库 Secrets
+      # （ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）
+      - name: Prepare release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::缺少 GitHub Secret ANDROID_KEYSTORE_BASE64（release keystore 的 base64）"
+            exit 1
+          fi
+          mkdir -p android/keystore
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/keystore/ci-release.jks
+          cat > android/keystore.properties <<EOF
+          storeFile=keystore/ci-release.jks
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+
+      - name: Build release APK
+        env:
+          VERSION_CODE: ${{ inputs.version_code }}
+          VERSION_NAME: ${{ inputs.version_name }}
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Check output
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error::未找到已签名的 release APK：$APK"
+            exit 1
+          fi
+          SHA256=$(sha256sum "$APK" | awk '{print $1}')
+          SIZE=$(stat -c%s "$APK")
+          echo "APK SHA-256: $SHA256 ($SIZE bytes)"
+          {
+            echo "### Android Release APK"
+            echo ""
+            echo "- versionCode: \`${{ inputs.version_code || 'version.properties' }}\`"
+            echo "- versionName: \`${{ inputs.version_name || 'version.properties' }}\`"
+            echo "- SHA-256: \`$SHA256\`"
+            echo "- Size: \`$SIZE bytes\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: tulipagent-android-debug
-          path: frontend/android/app/build/outputs/apk/debug/app-debug.apk
+          name: tulipagent-android-release
+          path: frontend/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

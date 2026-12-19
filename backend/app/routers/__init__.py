@@ -13,6 +13,8 @@ from .admin import router as admin_router
 from .memory import router as memory_router
 from .shopping import router as shopping_router
 from .menu import router as menu_router
+from .app_update import router as app_update_router
+from .workbench import router as workbench_router
 
 __all__ = [
     "chat_router",
@@ -29,4 +31,6 @@ __all__ = [
     "memory_router",
     "shopping_router",
     "menu_router",
+    "app_update_router",
+    "workbench_router",
 ]
