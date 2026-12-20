@@ -54,6 +54,17 @@ interface AndroidLocalNotifyPlugin {
   stopVoiceStream(): Promise<{ pcmBase64?: string }>;
 }
 
+/**
+ * 为什么要把插件代理包一层普通对象：
+ * Capacitor 的插件代理会对任意属性访问（包括 Promise 解析时读取的 `then`）
+ * 都返回一个“调用原生方法”的函数，若 async 函数直接 `return registerPlugin(...)`，
+ * `await` 会把代理当作 thenable 调用原生 `then` 方法并永久挂起。
+ * 返回普通对象 `{ plugin }` 可避免 thenable 同化（与 lib/app-updater.ts 的写法一致）。
+ */
+interface AndroidPluginContext {
+  plugin: AndroidLocalNotifyPlugin;
+}
+
 interface HarmonyTulipNative {
   saveAuth(apiBase: string, token: string): void;
   clearAuth(): void;
@@ -77,14 +88,14 @@ function getHarmonyBridge(): HarmonyTulipNative | null {
   return native && typeof native.showNotification === "function" ? native : null;
 }
 
-async function getAndroidPlugin(): Promise<AndroidLocalNotifyPlugin | null> {
+async function getAndroidPlugin(): Promise<AndroidPluginContext | null> {
   if (typeof window === "undefined") return null;
   try {
     const mod = await import("@capacitor/core");
     if (!mod.Capacitor.isNativePlatform() || mod.Capacitor.getPlatform() !== "android") {
       return null;
     }
-    return mod.registerPlugin<AndroidLocalNotifyPlugin>("LocalNotify");
+    return { plugin: mod.registerPlugin<AndroidLocalNotifyPlugin>("LocalNotify") };
   } catch {
     return null;
   }
@@ -113,7 +124,7 @@ export async function requestNativeNotificationPermission(): Promise<boolean> {
     }
     return true;
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return false;
   try {
     const result = await plugin.requestPermission();
@@ -147,7 +158,7 @@ export async function showLocalNotification(
     }
     return;
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return;
   try {
     await plugin.showNotification({
@@ -173,7 +184,7 @@ export async function syncNativeAuth(apiBase: string, token: string): Promise<vo
     }
     return;
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return;
   try {
     await plugin.configureBackground({ apiBase, token });
@@ -193,7 +204,7 @@ export async function clearNativeAuth(): Promise<void> {
     }
     return;
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return;
   try {
     await plugin.clearLocalData();
@@ -204,7 +215,7 @@ export async function clearNativeAuth(): Promise<void> {
 
 /** 立即触发一次原生后台轮询（App 在前台时调用，发现新通知即弹系统通知） */
 export async function syncNativeNow(): Promise<void> {
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return;
   try {
     await plugin.syncNow();
@@ -224,7 +235,7 @@ export async function saveNativeOfflineSnapshot(snapshotJson: string): Promise<v
     }
     return;
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return;
   try {
     await plugin.saveOfflineSnapshot({ snapshot: snapshotJson });
@@ -244,7 +255,7 @@ export async function getNativeOfflineSnapshot(): Promise<string | null> {
       return null;
     }
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return null;
   try {
     const result = await plugin.getOfflineSnapshot();
@@ -265,7 +276,7 @@ export async function consumePendingNotificationLink(): Promise<string | null> {
       return null;
     }
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return null;
   try {
     const result = await plugin.consumePendingLink();
@@ -385,7 +396,7 @@ export async function startNativeVoiceStream(): Promise<NativeVoiceStreamHandle 
   if (harmony && typeof harmony.startVoiceStream === "function") {
     return startHarmonyVoiceStream(harmony);
   }
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return null;
   if (typeof plugin.startVoiceStream !== "function") {
     throw new Error("当前 App 版本不支持电话模式，请更新到最新版本");
@@ -430,7 +441,7 @@ export async function startNativeVoiceStream(): Promise<NativeVoiceStreamHandle 
  * 非 Android 原生环境返回 null。
  */
 export async function startNativeVoiceCapture(): Promise<NativeRecordingHandle | null> {
-  const plugin = await getAndroidPlugin();
+  const plugin = (await getAndroidPlugin())?.plugin;
   if (!plugin) return null;
   try {
     await plugin.startVoiceCapture();
