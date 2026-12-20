@@ -32,6 +32,8 @@ export async function GET(request: NextRequest, { params }: RouteContextParams) 
   }
 
   const encodedPath = path.map((segment) => encodeURIComponent(segment)).join("/");
+  // 安装包体积较大，慢速网络下需要更长的传输时间；普通文件仍保持较短超时
+  const timeoutMs = path[0] === "releases" ? 120000 : 15000;
 
   let upstream: Response;
   try {
@@ -39,7 +41,7 @@ export async function GET(request: NextRequest, { params }: RouteContextParams) 
       headers: { Accept: request.headers.get("accept") || "*/*" },
       cache: "no-store",
       // 后端卡住时不要让 /files 请求无限期占用连接
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     const timedOut =

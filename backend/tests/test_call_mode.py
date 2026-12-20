@@ -190,7 +190,7 @@ async def test_graph_agent_node_uses_call_llm_in_call_mode(monkeypatch):
     async def fake_nickname(account_id):
         return "测试用户"
 
-    async def fake_memory(account_id, group_id, user_message):
+    async def fake_memory(account_id, user_message):
         return ""
 
     monkeypatch.setattr(graph_module, "_get_user_nickname", fake_nickname)

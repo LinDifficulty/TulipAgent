@@ -5,7 +5,7 @@ from typing import Annotated, Sequence, TypedDict
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode
-from sqlalchemy import select, or_
+from sqlalchemy import select
 
 from ..database import async_session_factory
 from ..models.account import Account
@@ -66,24 +66,23 @@ def _last_user_message(messages: Sequence[BaseMessage]) -> str:
     return ""
 
 
-async def _get_memory_context(account_id: str, group_id: int | None, user_message: str) -> str:
-    """按相关性加载长期记忆，注入系统提示。
+async def _get_memory_context(account_id: str, user_message: str) -> str:
+    """按相关性加载当前账号自己的长期记忆，注入系统提示。
 
-    修复：原实现始终取最新 20 条注入，无关记忆浪费 token 且可能误导回答。
-    现在用字符 n-gram 重叠度对最新 200 条评分，取 top 相关记忆；
+    长期记忆是私人数据，只读取 account_id 本人的记忆，不做组内共享。
+    用字符 n-gram 重叠度对最新 200 条评分，取 top 相关记忆；
     无命中时退回最近几条，保证长期记忆仍可用。
     """
     try:
         account_id_int = int(account_id) if account_id and account_id.isdigit() else None
-        stmt = select(Memory)
-        if group_id is not None:
-            stmt = stmt.where(or_(
-                Memory.group_id == group_id,
-                Memory.account_id == account_id_int,
-            ))
-        elif account_id_int is not None:
-            stmt = stmt.where(Memory.account_id == account_id_int)
-        stmt = stmt.order_by(Memory.created_at.desc()).limit(200)
+        if account_id_int is None:
+            return ""
+        stmt = (
+            select(Memory)
+            .where(Memory.account_id == account_id_int)
+            .order_by(Memory.created_at.desc())
+            .limit(200)
+        )
 
         async with async_session_factory() as session:
             result = await session.execute(stmt)
@@ -150,14 +149,13 @@ def create_agent_graph():
         """Agent 节点 - 调用 LLM"""
         messages = state["messages"]
         account_id = state.get("account_id", state.get("user_id", ""))
-        group_id = state.get("group_id")
 
         # 用户昵称（来自数据库 Account.nickname）
         user_name = await _get_user_nickname(account_id)
 
         # 长期记忆（按与最近一条用户消息的相关性筛选）
         user_message = _last_user_message(messages)
-        memory_context = await _get_memory_context(account_id, group_id, user_message)
+        memory_context = await _get_memory_context(account_id, user_message)
 
         # 构建系统提示（电话模式下附加口语化/简短播报要求）
         call_scenario = current_call_scenario.get()

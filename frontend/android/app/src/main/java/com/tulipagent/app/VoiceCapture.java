@@ -24,9 +24,15 @@ final class VoiceCapture {
     private Thread thread;
     private ByteArrayOutputStream buffer;
     private volatile boolean capturing = false;
+    /** 采集意外中断时的错误信息，供前端展示并触发重试 */
+    private volatile String errorMessage = null;
 
     synchronized boolean isCapturing() {
         return capturing;
+    }
+
+    String getError() {
+        return errorMessage;
     }
 
     @SuppressLint("MissingPermission")
@@ -35,6 +41,7 @@ final class VoiceCapture {
         if (capturing || record != null) {
             stopInternal();
         }
+        errorMessage = null;
         int minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         );
@@ -43,10 +50,11 @@ final class VoiceCapture {
         }
         int bufferSize = Math.max(minBuf * 4, SAMPLE_RATE * 2);
         // 优先用 VOICE_COMMUNICATION 音源：系统会启用回声消除/降噪，
-        // 电话模式 AI 播报时保留麦克风做「开口打断」不容易被扬声器回声误触发；不支持时退回 MIC。
-        AudioRecord recorder = createRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, bufferSize);
+        // 电话模式 AI 播报时保留麦克风做「开口打断」不容易被扬声器回声误触发；
+        // 初始化或启动失败时退回 MIC。
+        AudioRecord recorder = createAndStart(MediaRecorder.AudioSource.VOICE_COMMUNICATION, bufferSize);
         if (recorder == null) {
-            recorder = createRecorder(MediaRecorder.AudioSource.MIC, bufferSize);
+            recorder = createAndStart(MediaRecorder.AudioSource.MIC, bufferSize);
         }
         if (recorder == null) {
             throw new IllegalStateException("麦克风初始化失败");
@@ -57,7 +65,6 @@ final class VoiceCapture {
             buffer = new ByteArrayOutputStream();
         }
         capturing = true;
-        activeRecorder.startRecording();
         thread = new Thread(() -> {
             byte[] chunk = new byte[3200];
             try {
@@ -70,13 +77,48 @@ final class VoiceCapture {
                             }
                         }
                     } else if (read < 0) {
+                        markUnexpectedStop();
                         break;
                     }
                 }
             } catch (Throwable ignored) {
+                markUnexpectedStop();
             }
         }, "tulip-voice-capture");
         thread.start();
+    }
+
+    /** 仍在采集状态却读到错误/异常时记录错误并结束采集，避免前端无限轮询空数据 */
+    private void markUnexpectedStop() {
+        if (capturing) {
+            errorMessage = "麦克风采集中断，请检查是否被其他应用占用";
+            capturing = false;
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private static AudioRecord createAndStart(int source, int bufferSize) {
+        AudioRecord recorder = createRecorder(source, bufferSize);
+        if (recorder == null) {
+            return null;
+        }
+        try {
+            recorder.startRecording();
+            if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                return recorder;
+            }
+        } catch (Throwable ignored) {
+            // 启动失败（例如音源被占用）：释放后由调用方尝试下一个音源
+        }
+        try {
+            recorder.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            recorder.release();
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     @SuppressLint("MissingPermission")

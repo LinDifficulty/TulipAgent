@@ -159,19 +159,24 @@ async def test_search_across_domains(client: AsyncClient, search_data):
 
 @pytest.mark.asyncio
 async def test_search_shared_and_personal_visibility(client: AsyncClient, search_data):
-    # 同组成员能搜到共享日程、菜品和长期记忆
-    resp = await client.get("/api/search?q=咖啡", headers=auth("search_user2"))
-    data = resp.json()
-    domains = {group["domain"]: group for group in data["groups"]}
+    # 长期记忆是私人数据：本人能搜到自己的记忆，并可跳转记忆管理
+    resp = await client.get("/api/search?q=咖啡", headers=auth("search_user1"))
+    domains = {group["domain"]: group for group in resp.json()["groups"]}
     assert "memories" in domains
     assert any("美式咖啡" in item["title"] for item in domains["memories"]["items"])
     assert domains["memories"]["items"][0]["link"] == {"dialog": "memory"}
-    # 小塔的个人待办对小郁不可见
+
+    # 同组成员搜不到别人的长期记忆；小塔的个人待办对小郁也不可见
+    resp = await client.get("/api/search?q=咖啡", headers=auth("search_user2"))
+    domains = {group["domain"]: group for group in resp.json()["groups"]}
+    assert "memories" not in domains or all(
+        "美式咖啡" not in item["title"] for item in domains["memories"]["items"]
+    )
     assert "todos" not in domains or all(
         "买牛奶" not in item["title"] for item in domains["todos"]["items"]
     )
 
-    # 外组用户搜不到本组数据
+    # 外组用户只能搜到自己的长期记忆
     resp = await client.get("/api/search?q=咖啡", headers=auth("search_other"))
     domains = {group["domain"]: group for group in resp.json()["groups"]}
     assert "memories" in domains

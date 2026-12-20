@@ -21,8 +21,9 @@ class Memory(Base):
     # 关键词，逗号分隔，用于检索
     keywords: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
-    # 归属
+    # 归属（长期记忆仅 account_id 本人可见，不共享）
     account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id"), nullable=False, index=True)
+    # 历史遗留列：保留用于旧库兼容，新记录不再写入，也不参与任何可见性判断
     group_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("user_groups.id"), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))

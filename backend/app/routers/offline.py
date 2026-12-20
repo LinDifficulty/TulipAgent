@@ -375,14 +375,8 @@ async def get_offline_snapshot(
         for item in notification_rows
     ]
 
-    # 长期记忆（与记忆页面相同的可见范围）
-    memory_query = select(Memory)
-    if account.group_id is not None:
-        memory_query = memory_query.where(
-            (Memory.group_id == account.group_id) | (Memory.account_id == account.id)
-        )
-    else:
-        memory_query = memory_query.where(Memory.account_id == account.id)
+    # 长期记忆（仅自己的，私人数据不共享）
+    memory_query = select(Memory).where(Memory.account_id == account.id)
     memory_rows = list(
         (
             await db.execute(

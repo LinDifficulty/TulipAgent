@@ -4603,7 +4603,6 @@ class MemoryToolInput(BaseModel):
     keywords: Optional[str] = Field(None, description="关键词，逗号分隔，用于后续检索，如'咖啡,偏好,饮品'（save/update 用）")
     query: Optional[str] = Field(None, description="搜索关键词（recall 用，可选；为空时列出最近的记忆）")
     memory_id: Optional[int] = Field(None, description="记忆ID（update/delete 时必填，可从 recall 获取）")
-    scope: Optional[str] = Field(None, description="长期记忆目前只能家庭组共享；传 personal 会被拒绝，避免主人误以为可以单独保密")
 
 
 @tool("memory_tool", args_schema=MemoryToolInput)
@@ -4615,15 +4614,10 @@ async def memory_tool(
     keywords: Optional[str] = None,
     query: Optional[str] = None,
     memory_id: Optional[int] = None,
-    scope: Optional[str] = None,
 ) -> str:
-    """长期记忆管理，记住用户提到的重要信息。记忆对家庭组可见，目前不支持仅自己可见。action 可选值：save（保存）/ recall（检索；不带 query 时列出最近记忆）/ update（修改）/ delete（删除）。"""
+    """长期记忆管理，记住用户提到的重要信息。长期记忆仅当前用户自己可见（私人），不支持共享。action 可选值：save（保存）/ recall（检索；不带 query 时列出最近记忆）/ update（修改）/ delete（删除）。"""
     account_id = _account_id()
-    group_id = _group_id()
     _check_choice(category, MEMORY_CATEGORIES, "记忆类型")
-    _check_choice(scope, ("personal", "shared"), "记忆共享范围")
-    if scope == "personal":
-        return "❌ 长期记忆只能对家庭组共享，无法单独保密；请不要保存需要保密的内容"
 
     if action == "save":
         if not content or not content.strip():
@@ -4638,7 +4632,6 @@ async def memory_tool(
                 category=category if category is not None else "user_fact",
                 keywords=keywords,
                 account_id=account_id_int,
-                group_id=group_id,
             )
             session.add(memory)
             await session.commit()
@@ -4647,18 +4640,13 @@ async def memory_tool(
     if action == "recall":
         query_text = (query or "").strip()
         async with async_session_factory() as session:
-            stmt = select(Memory)
-
             # 将 context var 中的字符串 account_id 转为 int 用于 Memory 查询
             account_id_int = int(account_id) if account_id.isdigit() else None
+            if account_id_int is None:
+                return "❌ 无法确定当前账户，请确保已登录"
 
-            if group_id is not None:
-                stmt = stmt.where(or_(
-                    Memory.group_id == group_id,
-                    Memory.account_id == account_id_int,
-                ))
-            elif account_id_int is not None:
-                stmt = stmt.where(Memory.account_id == account_id_int)
+            # 长期记忆仅自己可见：只查询当前账号自己的记忆
+            stmt = select(Memory).where(Memory.account_id == account_id_int)
             if category is not None:
                 stmt = stmt.where(Memory.category == category)
 
@@ -4716,7 +4704,7 @@ async def memory_tool(
                 return f"❌ 未找到记忆 ID: {memory_id}"
 
             account_id_int = int(account_id) if account_id.isdigit() else None
-            if memory.account_id != account_id_int and not current_is_admin.get():
+            if memory.account_id != account_id_int:
                 return "❌ 无权修改此记忆"
 
             if content is not None:
@@ -4737,7 +4725,7 @@ async def memory_tool(
                 return f"❌ 未找到记忆 ID: {memory_id}"
 
             account_id_int = int(account_id) if account_id.isdigit() else None
-            if memory.account_id != account_id_int and not current_is_admin.get():
+            if memory.account_id != account_id_int:
                 return "❌ 无权删除此记忆"
 
             content = memory.content

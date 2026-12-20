@@ -2,7 +2,8 @@
 
 覆盖：日程、待办、纪念日、工作日志、工作任务、购物清单、租房水电、
 家庭小馆（菜品 / 菜单）、愿望清单、长期记忆、聊天记录。
-所有查询都复用 sharing_utils 的可见性过滤，不会搜到无权查看的数据。
+除私人数据（长期记忆、聊天记录只查自己的）外，所有查询都复用
+sharing_utils 的可见性过滤，不会搜到无权查看的数据。
 """
 from __future__ import annotations
 
@@ -495,22 +496,14 @@ async def global_search(
     )
     add_group("wishes", "愿望清单", items, more)
 
-    # ---------- 长期记忆（家庭组可见 + 自己的） ----------
+    # ---------- 长期记忆（仅自己的，私人数据不共享） ----------
     memory_query = select(Memory).where(
+        Memory.account_id == account.id,
         or_(
             Memory.content.ilike(pattern, escape="\\"),
             Memory.keywords.ilike(pattern, escape="\\"),
-        )
+        ),
     )
-    if account.group_id is not None:
-        memory_query = memory_query.where(
-            or_(
-                Memory.group_id == account.group_id,
-                Memory.account_id == account.id,
-            )
-        )
-    else:
-        memory_query = memory_query.where(Memory.account_id == account.id)
     rows = list(
         (
             await db.execute(

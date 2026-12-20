@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
-from sqlalchemy import select, or_
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
@@ -82,13 +82,12 @@ async def create_memory(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """保存一条长期记忆"""
+    """保存一条长期记忆（仅自己可见，不共享）"""
     memory = Memory(
         content=data.content,
         category=data.category,
         keywords=data.keywords,
         account_id=account.id,
-        group_id=account.group_id,
     )
     db.add(memory)
     await db.commit()
@@ -103,17 +102,9 @@ async def list_memories(
     account: Account = Depends(get_current_account),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取记忆列表"""
-    query = select(Memory)
-
-    # 按用户组过滤：组内共享 + 自己的
-    if account.group_id is not None:
-        query = query.where(or_(
-            Memory.group_id == account.group_id,
-            Memory.account_id == account.id,
-        ))
-    else:
-        query = query.where(Memory.account_id == account.id)
+    """获取记忆列表（仅返回当前账号自己的记忆）"""
+    # 长期记忆是私人数据：只按 account_id 过滤，不做任何组内共享
+    query = select(Memory).where(Memory.account_id == account.id)
 
     if category:
         query = query.where(Memory.category == category)
@@ -138,8 +129,8 @@ async def update_memory(
     if not memory:
         raise HTTPException(status_code=404, detail="记忆不存在")
 
-    # 权限检查：创建者或管理员
-    if memory.account_id != account.id and account.role != "admin":
+    # 记忆仅自己可见：只有创建者本人可以修改
+    if memory.account_id != account.id:
         raise HTTPException(status_code=403, detail="无权修改此记忆")
 
     if data.content is not None:
@@ -165,8 +156,8 @@ async def delete_memory(
     if not memory:
         raise HTTPException(status_code=404, detail="记忆不存在")
 
-    # 权限检查：创建者或管理员
-    if memory.account_id != account.id and account.role != "admin":
+    # 记忆仅自己可见：只有创建者本人可以删除
+    if memory.account_id != account.id:
         raise HTTPException(status_code=403, detail="无权删除此记忆")
 
     await db.delete(memory)

@@ -73,7 +73,7 @@ function splitKeywords(keywords?: string | null): string[] {
 }
 
 export function MemoryManagerDialog({ open, onClose }: MemoryManagerDialogProps) {
-  const { account, isAdmin } = useAuth();
+  const { account } = useAuth();
   const [memories, setMemories] = useState<MemoryData[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -143,7 +143,7 @@ export function MemoryManagerDialog({ open, onClose }: MemoryManagerDialogProps)
   if (!open || typeof document === "undefined") return null;
 
   const canModify = (memory: MemoryData): boolean =>
-    isAdmin || String(account?.id) === String(memory.account_id);
+    String(account?.id) === String(memory.account_id);
 
   const openCreateForm = () => {
     setEditing(null);
@@ -244,7 +244,7 @@ export function MemoryManagerDialog({ open, onClose }: MemoryManagerDialogProps)
             <div>
               <h2 className="text-base font-semibold text-foreground">长期记忆</h2>
               <p className="text-[11px] text-muted-foreground">
-                AI 记住的关于你们的信息 · 共 {memories.length} 条可见
+                AI 记住的 · 仅自己可见 · 共 {memories.length} 条
               </p>
             </div>
           </div>
@@ -464,7 +464,7 @@ export function MemoryManagerDialog({ open, onClose }: MemoryManagerDialogProps)
         {/* 底部 */}
         <div className="flex items-center justify-between px-5 py-3 border-t border-border shrink-0">
           <span className="text-[10px] text-muted-foreground/60">
-            只有创建者或管理员可以编辑 / 删除
+            长期记忆仅自己可见，不会共享给其他成员
           </span>
           <Button variant="ghost" size="sm" onClick={onClose}>
             关闭

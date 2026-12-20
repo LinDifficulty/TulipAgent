@@ -277,18 +277,51 @@ export function ChatContainer({ sessionId, onSessionChange }: ChatContainerProps
     [stopTts, ttsLoadingId, ttsPlayingId]
   );
 
-  // 查询语音能力；失败时保持隐藏语音按钮
+  // 查询语音能力；失败时保持隐藏语音按钮，但网络恢复/回到前台时重试，
+  // 避免冷启动瞬间探测失败导致整个会话都没有电话模式入口
   useEffect(() => {
     let cancelled = false;
-    getVoiceStatus()
-      .then((status) => {
-        if (!cancelled) setVoiceStatus(status);
-      })
-      .catch(() => {
-        // 旧后端或探测失败：不显示语音入口
-      });
+    let retryTimer: number | null = null;
+    let retryDelay = 5000;
+
+    const clearRetry = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const probe = () => {
+      clearRetry();
+      getVoiceStatus()
+        .then((status) => {
+          if (!cancelled) setVoiceStatus(status);
+        })
+        .catch(() => {
+          // 旧后端或探测失败：稍后重试（退避到最多 60 秒）
+          if (cancelled) return;
+          retryTimer = window.setTimeout(probe, retryDelay);
+          retryDelay = Math.min(retryDelay * 2, 60000);
+        });
+    };
+
+    const retryNow = () => {
+      if (cancelled) return;
+      retryDelay = 5000;
+      probe();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") retryNow();
+    };
+
+    probe();
+    window.addEventListener("online", retryNow);
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       cancelled = true;
+      clearRetry();
+      window.removeEventListener("online", retryNow);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, []);
 

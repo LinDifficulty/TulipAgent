@@ -26,6 +26,15 @@ export const WISH_STATUSES = [
   { value: "received", label: "已实现", color: "emerald" },
 ];
 
+export const WISH_STATUS_STYLES: Record<string, string> = {
+  wanted:
+    "bg-rose-100 text-rose-600 border-rose-200 dark:bg-rose-900/30 dark:text-rose-300 dark:border-rose-800/30",
+  planned:
+    "bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-800/30",
+  received:
+    "bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-800/30",
+};
+
 export function wishCategoryLabel(value: string): string {
   return WISH_CATEGORIES.find((c) => c.value === value)?.label || value;
 }
@@ -173,9 +182,9 @@ export function WishDialog({
         onClick={onClose}
       />
       {/* Dialog */}
-      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 max-h-[85vh] overflow-y-auto animate-fade-in-up">
+      <div className="relative z-10 bg-background border border-border rounded-xl shadow-lg w-[90vw] max-w-md mx-4 max-h-[90dvh] flex flex-col overflow-hidden animate-fade-in-up">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border sticky top-0 bg-background z-10">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border shrink-0 bg-background">
           <div className="flex items-center gap-2.5">
             <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-pink-100 dark:bg-pink-900/40">
               <Sparkles className="h-4 w-4 text-pink-600 dark:text-pink-400" />
@@ -186,6 +195,7 @@ export function WishDialog({
           </div>
           <button
             onClick={onClose}
+            aria-label="关闭"
             className="h-8 w-8 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
           >
             <X className="h-4 w-4" />
@@ -193,7 +203,8 @@ export function WishDialog({
         </div>
 
         {/* Form */}
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="flex flex-col min-h-0 flex-1">
+          <div className="flex-1 overflow-y-auto p-5 space-y-4 scroll-container">
           <div>
             <label className="block text-sm font-medium text-foreground mb-1.5">
               名称 <span className="text-destructive">*</span>
@@ -203,6 +214,7 @@ export function WishDialog({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="例如：拍立得相机 / 一起去看一次海"
+              maxLength={200}
               autoFocus
               className={inputClass}
             />
@@ -218,6 +230,7 @@ export function WishDialog({
                   key={c.value}
                   type="button"
                   onClick={() => setCategory(c.value)}
+                  aria-pressed={category === c.value}
                   className={`flex-1 px-3 py-2 rounded-lg text-sm font-medium border transition-all duration-200 ${
                     category === c.value
                       ? "bg-pink-100 text-pink-600 border-pink-200 dark:bg-pink-950/40 dark:text-pink-300 dark:border-pink-800/30"
@@ -241,9 +254,10 @@ export function WishDialog({
                   key={s.value}
                   type="button"
                   onClick={() => setStatus(s.value)}
+                  aria-pressed={status === s.value}
                   className={`flex-1 px-3 py-2 rounded-lg text-sm font-medium border transition-all duration-200 ${
                     status === s.value
-                      ? "bg-primary/10 text-primary border-primary/30 dark:bg-primary/20"
+                      ? WISH_STATUS_STYLES[s.value]
                       : "bg-background text-muted-foreground border-border hover:border-primary/40"
                   }`}
                 >
@@ -278,6 +292,7 @@ export function WishDialog({
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               placeholder="https://..."
+              maxLength={1000}
               className={inputClass}
             />
           </div>
@@ -291,6 +306,7 @@ export function WishDialog({
               onChange={(e) => setDescription(e.target.value)}
               placeholder="为什么想要它，或者一些小心愿"
               rows={3}
+              maxLength={2000}
               className="flex w-full rounded-lg border border-input bg-background px-4 py-2.5 text-sm transition-all duration-150 placeholder:text-muted-foreground/50 placeholder:font-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 focus-visible:border-ring/50 resize-none"
             />
           </div>
@@ -306,8 +322,9 @@ export function WishDialog({
           {error && (
             <p className="text-sm text-destructive font-medium">{error}</p>
           )}
+          </div>
 
-          <div className="flex justify-end gap-2 pt-2 sticky bottom-0 bg-background pb-1">
+          <div className="shrink-0 flex justify-end gap-2 px-5 py-3 border-t border-border bg-background">
             <Button type="button" variant="ghost" onClick={onClose}>
               取消
             </Button>

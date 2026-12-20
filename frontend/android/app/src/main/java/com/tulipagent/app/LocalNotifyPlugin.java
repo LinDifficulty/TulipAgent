@@ -245,6 +245,10 @@ public class LocalNotifyPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("pcmBase64", pcm.length > 0 ? Base64.encodeToString(pcm, Base64.NO_WRAP) : "");
         ret.put("active", voiceCapture.isCapturing());
+        String error = voiceCapture.getError();
+        if (error != null) {
+            ret.put("error", error);
+        }
         call.resolve(ret);
     }
 

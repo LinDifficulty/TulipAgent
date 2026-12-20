@@ -50,7 +50,7 @@ interface AndroidLocalNotifyPlugin {
   stopVoiceCapture(): Promise<{ wavBase64: string }>;
   cancelVoiceCapture(): Promise<void>;
   startVoiceStream(): Promise<{ started: boolean }>;
-  pullVoiceChunk(): Promise<{ pcmBase64?: string; active?: boolean }>;
+  pullVoiceChunk(): Promise<{ pcmBase64?: string; active?: boolean; error?: string }>;
   stopVoiceStream(): Promise<{ pcmBase64?: string }>;
 }
 
@@ -404,6 +404,10 @@ export async function startNativeVoiceStream(): Promise<NativeVoiceStreamHandle 
     async pull(): Promise<Uint8Array> {
       if (finished) return new Uint8Array(0);
       const result = await plugin.pullVoiceChunk();
+      if (result?.error) throw new Error(result.error);
+      if (result?.active === false) {
+        throw new Error("麦克风采集中断，请检查是否被其他应用占用");
+      }
       if (!result?.pcmBase64) return new Uint8Array(0);
       return base64ToBytes(result.pcmBase64);
     },

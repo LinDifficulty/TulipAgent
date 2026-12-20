@@ -64,7 +64,7 @@ export function ShareSelector({
   const renderMemberRow = (id: string, label: string, extraNote?: string) => (
     <label
       key={id}
-      className={`flex items-center gap-3 px-3 py-2 rounded-lg cursor-pointer transition-all duration-150 ${
+      className={`flex items-center gap-3 px-3 py-2 min-h-[44px] rounded-lg cursor-pointer transition-all duration-150 ${
         sharedWith.includes(id)
           ? "bg-emerald-100/60 dark:bg-emerald-900/25 border border-emerald-200/60 dark:border-emerald-800/30"
           : "hover:bg-muted/50 border border-transparent"
@@ -126,7 +126,7 @@ export function ShareSelector({
         <div className="flex gap-2 mb-2">
           {[
             { value: "personal", label: "不共享" },
-            { value: "shared", label: "共享给指定成员" },
+            { value: "shared", label: "指定共享" },
           ].map((s) => (
             <button
               key={s.value}
